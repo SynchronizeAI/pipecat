@@ -20,15 +20,19 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+from pipecat.services.anthropic.llm import AnthropicLLMService
 from pipecat.services.google.llm import GoogleLLMService
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.utils.asyncio.task_manager import TaskManager
 
 
-@pytest_asyncio.fixture(params=["openai", "google"])
+@pytest_asyncio.fixture(params=["openai", "google", "anthropic"])
 async def service(request):
     if request.param == "google":
         llm = GoogleLLMService(api_key="test-key")
+    elif request.param == "anthropic":
+        client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(create=AsyncMock())))
+        llm = AnthropicLLMService(api_key="test-key", client=client)
     else:
         with patch.object(OpenAILLMService, "create_client"):
             llm = OpenAILLMService(api_key="test-key")
@@ -51,7 +55,39 @@ async def service(request):
 async def respond(
     service, names, text="Your booking is confirmed.", during_stream=None, arguments=None
 ):
-    if isinstance(service, GoogleLLMService):
+    if isinstance(service, AnthropicLLMService):
+
+        async def stream(api_call, params):
+            async def events():
+                yield SimpleNamespace(
+                    type="content_block_start", index=0, content_block=SimpleNamespace(type="text")
+                )
+                yield SimpleNamespace(
+                    type="content_block_delta", index=0, delta=SimpleNamespace(text=text)
+                )
+                if during_stream:
+                    await during_stream()
+                for i, name in enumerate(names):
+                    yield SimpleNamespace(
+                        type="content_block_start",
+                        index=i + 1,
+                        content_block=SimpleNamespace(type="tool_use", id=f"call-{i}", name=name),
+                    )
+                    yield SimpleNamespace(
+                        type="content_block_delta",
+                        index=i + 1,
+                        delta=SimpleNamespace(partial_json=json.dumps(arguments or {})),
+                    )
+                yield SimpleNamespace(
+                    type="message_delta",
+                    delta=SimpleNamespace(stop_reason="tool_use"),
+                    usage=None,
+                )
+
+            return events()
+
+        service._create_message_stream = stream
+    elif isinstance(service, GoogleLLMService):
 
         async def stream(context):
             yield types.GenerateContentResponse(
