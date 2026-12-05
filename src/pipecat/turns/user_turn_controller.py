@@ -538,6 +538,7 @@ class UserTurnController(BaseObject):
         return UserTurnStartedParams(
             enable_interruptions=all(d.enable_interruptions for d in decisions),
             enable_user_speaking_frames=all(d.enable_user_speaking_frames for d in decisions),
+            user_speech_ended=any(d.user_speech_ended for d in decisions),
         )
 
     async def _trigger_user_turn_start(
@@ -562,6 +563,10 @@ class UserTurnController(BaseObject):
             await s.handle_user_turn_started()
 
         await self._call_event_handler("on_user_turn_started", strategy, params)
+        if params.user_speech_ended:
+            await self._trigger_user_turn_stop(
+                None, UserTurnStoppedParams(enable_user_speaking_frames=True)
+            )
 
     @property
     def _stop_mode(self) -> StrategyMode:

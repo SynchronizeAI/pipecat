@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+from pipecat.turns.user_start.barge_in_words import ACKNOWLEDGEMENT_TOKENS
 import asyncio
 import unittest
 import warnings
@@ -54,11 +55,13 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
         strategy = MinWordsUserTurnStartStrategy(min_words=2)
 
         should_start = None
+        start_params = []
 
         @strategy.event_handler("on_user_turn_started")
         async def on_user_turn_started(strategy, params):
             nonlocal should_start
             should_start = True
+            start_params.append(params)
 
         await strategy.process_frame(BotStartedSpeakingFrame())
         await strategy.process_frame(TranscriptionFrame(text="Hello", user_id="cat", timestamp=""))
@@ -68,6 +71,7 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
             TranscriptionFrame(text="Hello there!", user_id="cat", timestamp="")
         )
         self.assertTrue(should_start)
+        self.assertTrue(start_params[0].enable_interruptions)
 
         # A new turn starts; the strategy re-arms.
         should_start = None
@@ -81,6 +85,25 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
             TranscriptionFrame(text="How are you?", user_id="cat", timestamp="")
         )
         self.assertTrue(should_start)
+        self.assertTrue(start_params[1].enable_interruptions)
+
+    async def test_short_speech_is_kept_and_started_after_bot_stops(self):
+        strategy = MinWordsUserTurnStartStrategy(min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS)
+        events = await self._listen(strategy)
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(
+            TranscriptionFrame(text="555-0142", user_id="cat", timestamp="now")
+        )
+
+        self.assertEqual(events["turns"], [])
+        self.assertEqual(events["resets"], 0)
+
+        await strategy.process_frame(BotStoppedSpeakingFrame())
+
+        self.assertEqual(len(events["turns"]), 1)
+        self.assertFalse(events["turns"][0].enable_interruptions)
+        self.assertTrue(events["turns"][0].user_speech_ended)
 
     async def test_bot_speaking_singlw_words(self):
         strategy = MinWordsUserTurnStartStrategy(min_words=3)
@@ -282,10 +305,12 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(strategy.last_decision["words"], 1)
 
                 await strategy.process_frame(BotStoppedSpeakingFrame())
+                self.assertEqual(len(events["turns"]), 1)
+                await strategy.handle_user_turn_started()
                 await strategy.process_frame(
                     TranscriptionFrame(text=text, user_id="cat", timestamp="now")
                 )
-                self.assertEqual(len(events["turns"]), 1)
+                self.assertEqual(len(events["turns"]), 2)
 
     async def test_filler_only_text_is_ignored_when_idle_if_enabled(self):
         for text in ("um", "uh", "음...", "어."):
@@ -300,6 +325,19 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(events["resets"], 1)
                 self.assertEqual(strategy.last_decision["class"], "filler")
                 self.assertFalse(strategy.last_decision["bot_active"])
+
+    async def test_filler_only_text_is_ignored_while_bot_speaks(self):
+        strategy = MinWordsUserTurnStartStrategy(min_words=2)
+        events = await self._listen(strategy)
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(
+            TranscriptionFrame(text="um", user_id="cat", timestamp="now")
+        )
+
+        self.assertEqual(events["turns"], [])
+        self.assertEqual(events["resets"], 1)
+        self.assertEqual(strategy.last_decision["class"], "filler")
 
     async def test_all_filter_rules_remain_off_by_default(self):
         for text, bot_active, expected_start in (

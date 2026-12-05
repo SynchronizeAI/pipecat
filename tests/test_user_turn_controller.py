@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+from pipecat.turns.user_start.barge_in_words import ACKNOWLEDGEMENT_TOKENS
 import asyncio
 import unittest
 import warnings
@@ -14,6 +15,7 @@ from loguru import logger
 from pipecat.audio.turn.base_turn_analyzer import EndOfTurnState
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
     Frame,
     LLMContextFrame,
     ProposedUserStartedSpeakingFrame,
@@ -569,6 +571,67 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(stops), 1)
         self.assertEqual(timeouts, [])
+        await controller.cleanup()
+
+    async def test_late_short_transcript_start_stops_without_another_provider_end(self):
+        controller = UserTurnController(
+            user_turn_strategies=UserTurnStrategies(
+                start=[MinWordsUserTurnStartStrategy(min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS)],
+                stop=[SpeechTimeoutUserTurnStopStrategy()],
+            )
+        )
+        await controller.setup(frame_processor_setup(self.task_manager))
+
+        starts = []
+        stops = []
+
+        @controller.event_handler("on_user_turn_started")
+        async def on_user_turn_started(_controller, _strategy, params):
+            starts.append(params)
+
+        @controller.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(_controller, strategy, params):
+            stops.append(strategy)
+
+        await controller.process_frame(BotStartedSpeakingFrame())
+        await controller.process_frame(
+            TranscriptionFrame(text="555-0142", user_id="", timestamp="now")
+        )
+        await controller.process_frame(VADUserStoppedSpeakingFrame())
+        await controller.process_frame(BotStoppedSpeakingFrame())
+
+        self.assertEqual(len(starts), 1)
+        self.assertFalse(starts[0].enable_interruptions)
+        self.assertTrue(starts[0].user_speech_ended)
+        self.assertEqual(stops, [None])
+        self.assertFalse(controller.has_active_user_turn)
+        await controller.cleanup()
+
+    async def test_late_short_transcript_start_stays_open_if_user_resumed(self):
+        controller = UserTurnController(
+            user_turn_strategies=UserTurnStrategies(
+                start=[MinWordsUserTurnStartStrategy(min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS)],
+                stop=[SpeechTimeoutUserTurnStopStrategy()],
+            )
+        )
+        await controller.setup(frame_processor_setup(self.task_manager))
+
+        stops = []
+
+        @controller.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(_controller, strategy, params):
+            stops.append(strategy)
+
+        await controller.process_frame(BotStartedSpeakingFrame())
+        await controller.process_frame(
+            TranscriptionFrame(text="555-0142", user_id="", timestamp="now")
+        )
+        await controller.process_frame(VADUserStoppedSpeakingFrame())
+        await controller.process_frame(VADUserStartedSpeakingFrame())
+        await controller.process_frame(BotStoppedSpeakingFrame())
+
+        self.assertEqual(stops, [])
+        self.assertTrue(controller.has_active_user_turn)
         await controller.cleanup()
 
     async def test_external_user_turn_strategies_no_timeout_while_speaking(self):
