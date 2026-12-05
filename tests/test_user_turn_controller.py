@@ -739,6 +739,53 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(inferred_text, ["First sentence. Second sentence."])
         await controller.cleanup()
 
+    async def test_number_endpoint_resumption_keeps_both_transcripts_in_one_turn(self):
+        stop_strategy = ExternalUserTurnStopStrategy(timeout=10.0, number_hold_timeout=0.03)
+        controller = UserTurnController(
+            user_turn_strategies=UserTurnStrategies(
+                start=[ExternalUserTurnStartStrategy()], stop=[stop_strategy]
+            )
+        )
+        await controller.setup(frame_processor_setup(self.task_manager))
+
+        starts = []
+        stops = []
+        inferred_text = []
+
+        @controller.event_handler("on_user_turn_started")
+        async def on_started(_controller, _strategy, params):
+            starts.append(params)
+
+        @controller.event_handler("on_user_turn_stopped")
+        async def on_stopped(_controller, _strategy, params):
+            stops.append(params)
+
+        @controller.event_handler("on_user_turn_inference_triggered")
+        async def on_inference(_controller, strategy, _speculation):
+            if strategy is stop_strategy:
+                inferred_text.append(stop_strategy._text)
+
+        await controller.process_frame(ProposedUserStartedSpeakingFrame())
+        await controller.process_frame(
+            TranscriptionFrame(text="다른 번호로 주세요. 010.", user_id="", timestamp="now")
+        )
+        await controller.process_frame(ProposedUserStoppedSpeakingFrame())
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(stops, [])
+
+        await controller.process_frame(ProposedUserStartedSpeakingFrame())
+        await controller.process_frame(
+            TranscriptionFrame(text=" 5555 0142", user_id="", timestamp="now")
+        )
+        await controller.process_frame(ProposedUserStoppedSpeakingFrame())
+        self.assertEqual(stops, [])
+
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(inferred_text, ["다른 번호로 주세요. 010. 5555 0142"])
+        await controller.cleanup()
+
     async def test_late_short_transcript_start_stays_open_if_user_resumed(self):
         controller = UserTurnController(
             user_turn_strategies=UserTurnStrategies(

@@ -22,6 +22,7 @@ from pipecat.frames.frames import (
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.turns.user_stop.base_user_turn_stop_strategy import BaseUserTurnStopStrategy
+from pipecat.utils.text.trailing_number import ends_with_number
 
 
 class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
@@ -55,6 +56,7 @@ class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
         *,
         timeout: float = 0.5,
         vad_hold_timeout: float = 0.8,
+        number_hold_timeout: float = 0.0,
         wait_for_transcript: bool = True,
         **kwargs,
     ):
@@ -66,6 +68,7 @@ class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
                 is decided once the text has settled.
             vad_hold_timeout: Maximum time to hold a proposed stop while local
                 VAD still reports speech.
+            number_hold_timeout: Maximum time to hold a proposed stop after transcript text ending in a number.
             wait_for_transcript: When True (default), turn-stop signaling
                 waits for transcript text to arrive after the external
                 stop signal. When False, the strategy signals turn-stop as
@@ -80,6 +83,7 @@ class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
         super().__init__(**kwargs)
         self._timeout = timeout
         self._vad_hold_timeout = vad_hold_timeout
+        self._number_hold_timeout = number_hold_timeout
         self._wait_for_transcript = wait_for_transcript
         self._text = ""
         self._user_speaking = False
@@ -160,7 +164,6 @@ class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
             self._decided = False
         elif isinstance(frame, VADUserStoppedSpeakingFrame):
             self._vad_speaking = False
-            await self._cancel_vad_hold_timer()
             await self._maybe_report_user_turn_stopped()
         elif isinstance(frame, InterimTranscriptionFrame):
             await self._handle_interim_transcription(frame)
@@ -243,20 +246,28 @@ class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
             await self._report_user_turn_stopped()
             return
         if not self._seen_interim_results and self._text:
-            if (
-                self._vad_speaking
-                and self._external_stop_received
-                and not self._turn_announced_elsewhere
-            ):
+            external_proposal = self._external_stop_received and not self._turn_announced_elsewhere
+            hold_vad = self._vad_speaking and external_proposal
+            hold_timeout = max(
+                self._number_hold_timeout
+                if self._number_hold_timeout > 0
+                and external_proposal
+                and ends_with_number(self._text)
+                else 0,
+                self._vad_hold_timeout if hold_vad else 0,
+            )
+            if hold_vad or hold_timeout:
                 if not self._vad_hold_task:
                     self._vad_hold_task = self.create_task(
-                        self._vad_hold_timer_handler(), f"{self}::_vad_hold_timer_handler"
+                        self._vad_hold_timer_handler(hold_timeout),
+                        f"{self}::_vad_hold_timer_handler",
                     )
                 return
+            await self._cancel_vad_hold_timer()
             await self._report_user_turn_stopped()
 
-    async def _vad_hold_timer_handler(self):
-        await asyncio.sleep(self._vad_hold_timeout)
+    async def _vad_hold_timer_handler(self, timeout: float):
+        await asyncio.sleep(timeout)
         self._vad_hold_task = None
         if self._turn_open and self._external_stop_received and not self._turn_announced_elsewhere:
             await self._report_user_turn_stopped()
