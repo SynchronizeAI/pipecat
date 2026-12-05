@@ -974,6 +974,75 @@ class TestExternalUserTurnStopStrategy(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(params.enable_user_speaking_frames)
         await strategy.cleanup()
 
+    async def test_proposed_stop_waits_for_local_vad_silence(self):
+        strategy = ExternalUserTurnStopStrategy(timeout=10.0, vad_hold_timeout=1.0)
+        decisions = await self._open_turn(strategy)
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(ProposedUserStartedSpeakingFrame())
+        await strategy.process_frame(TranscriptionFrame(text="Hello", user_id="", timestamp="now"))
+        await strategy.process_frame(ProposedUserStoppedSpeakingFrame())
+
+        self.assertEqual(decisions, [])
+        self.assertIsNotNone(strategy._vad_hold_task)
+
+        await strategy.process_frame(VADUserStoppedSpeakingFrame())
+        self.assertEqual(len(decisions), 1)
+        self.assertIsNone(strategy._vad_hold_task)
+        await strategy.cleanup()
+
+    async def test_held_proposed_stop_times_out_while_vad_stays_active(self):
+        strategy = ExternalUserTurnStopStrategy(timeout=10.0, vad_hold_timeout=0.02)
+        decisions = await self._open_turn(strategy)
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(ProposedUserStartedSpeakingFrame())
+        await strategy.process_frame(TranscriptionFrame(text="Hello", user_id="", timestamp="now"))
+        await strategy.process_frame(ProposedUserStoppedSpeakingFrame())
+        self.assertEqual(decisions, [])
+
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(decisions), 1)
+        await strategy.cleanup()
+
+    async def test_proposed_stop_with_vad_silent_finalizes_immediately(self):
+        strategy = ExternalUserTurnStopStrategy(timeout=10.0)
+        decisions = await self._open_turn(strategy)
+
+        await strategy.process_frame(ProposedUserStartedSpeakingFrame())
+        await strategy.process_frame(TranscriptionFrame(text="Hello", user_id="", timestamp="now"))
+        await strategy.process_frame(ProposedUserStoppedSpeakingFrame())
+
+        self.assertEqual(len(decisions), 1)
+        self.assertIsNone(strategy._vad_hold_task)
+        await strategy.cleanup()
+
+    async def test_realtime_stop_does_not_wait_for_local_vad(self):
+        strategy = ExternalUserTurnStopStrategy(wait_for_transcript=False)
+        decisions = await self._open_turn(strategy)
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(ProposedUserStartedSpeakingFrame())
+        await strategy.process_frame(ProposedUserStoppedSpeakingFrame())
+
+        self.assertEqual(len(decisions), 1)
+        self.assertIsNone(strategy._vad_hold_task)
+        await strategy.cleanup()
+
+    async def test_stop_announced_elsewhere_does_not_wait_for_local_vad(self):
+        strategy = ExternalUserTurnStopStrategy(timeout=10.0)
+        decisions = await self._open_turn(strategy)
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(UserStartedSpeakingFrame())
+        await strategy.process_frame(TranscriptionFrame(text="Hello", user_id="", timestamp="now"))
+        await strategy.process_frame(UserStoppedSpeakingFrame())
+
+        self.assertEqual(len(decisions), 1)
+        self.assertFalse(decisions[0].enable_user_speaking_frames)
+        self.assertIsNone(strategy._vad_hold_task)
+        await strategy.cleanup()
+
     async def test_real_turn_frame_finalizes_with_emission_suppressed(self):
         strategy = ExternalUserTurnStopStrategy()
         await strategy.setup(frame_processor_setup(self.task_manager))

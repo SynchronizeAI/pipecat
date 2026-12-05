@@ -34,8 +34,8 @@ class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
     - :class:`~pipecat.frames.frames.ProposedUserStoppedSpeakingFrame` — a
       service proposing that the turn has ended. This strategy decides, and
       emits the :class:`~pipecat.frames.frames.UserStoppedSpeakingFrame` itself.
-      It may also hold the turn open past the proposal, which is what
-      ``wait_for_transcript`` does.
+      It may also wait for transcript text or local VAD silence before ending
+      the turn.
 
     - :class:`~pipecat.frames.frames.UserStoppedSpeakingFrame` — the turn end was
       already decided and announced elsewhere, typically by a shared
@@ -54,6 +54,7 @@ class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self,
         *,
         timeout: float = 0.5,
+        vad_hold_timeout: float = 0.8,
         wait_for_transcript: bool = True,
         **kwargs,
     ):
@@ -63,6 +64,8 @@ class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
             timeout: How long to wait after a final transcription for more of
                 them, so a turn whose transcription arrives late or in pieces
                 is decided once the text has settled.
+            vad_hold_timeout: Maximum time to hold a proposed stop while local
+                VAD still reports speech.
             wait_for_transcript: When True (default), turn-stop signaling
                 waits for transcript text to arrive after the external
                 stop signal. When False, the strategy signals turn-stop as
@@ -76,6 +79,7 @@ class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
         """
         super().__init__(**kwargs)
         self._timeout = timeout
+        self._vad_hold_timeout = vad_hold_timeout
         self._wait_for_transcript = wait_for_transcript
         self._text = ""
         self._user_speaking = False
@@ -83,11 +87,13 @@ class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._external_stop_received = False
         self._turn_announced_elsewhere = False
         self._turn_open = False
+        self._vad_speaking = False
         # Whether this strategy decided since the user last spoke or new text
         # arrived. The controller clears the decisions on speech, so it decides
         # again after that, but never repeats a decision that still counts.
         self._decided = False
         self._transcript_task: asyncio.Task | None = None
+        self._vad_hold_task: asyncio.Task | None = None
 
     @property
     def resolves_proposed_turn_stop_frames(self) -> bool:
@@ -122,11 +128,13 @@ class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._turn_announced_elsewhere = False
         self._decided = False
         await self._cancel_transcript_timer()
+        await self._cancel_vad_hold_timer()
 
     async def cleanup(self):
         """Cleanup the strategy."""
         await super().cleanup()
         await self._cancel_transcript_timer()
+        await self._cancel_vad_hold_timer()
 
     async def process_frame(self, frame: Frame):
         """Process an incoming frame to update strategy state.
@@ -146,10 +154,13 @@ class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
         elif isinstance(frame, UserStoppedSpeakingFrame):
             await self._handle_user_stopped_speaking(announced_elsewhere=True)
         elif isinstance(frame, VADUserStartedSpeakingFrame):
+            self._vad_speaking = True
             # The controller clears the decisions on any speech, even speech the
             # service doesn't hear, so this strategy decides again after it.
             self._decided = False
         elif isinstance(frame, VADUserStoppedSpeakingFrame):
+            self._vad_speaking = False
+            await self._cancel_vad_hold_timer()
             await self._maybe_report_user_turn_stopped()
         elif isinstance(frame, InterimTranscriptionFrame):
             await self._handle_interim_transcription(frame)
@@ -158,6 +169,7 @@ class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
 
     async def _handle_user_started_speaking(self, *, announced_elsewhere: bool):
         """Handle the external signal that the user is speaking."""
+        await self._cancel_vad_hold_timer()
         self._user_speaking = True
         self._external_stop_received = False
         self._decided = False
@@ -231,4 +243,25 @@ class ExternalUserTurnStopStrategy(BaseUserTurnStopStrategy):
             await self._report_user_turn_stopped()
             return
         if not self._seen_interim_results and self._text:
+            if (
+                self._vad_speaking
+                and self._external_stop_received
+                and not self._turn_announced_elsewhere
+            ):
+                if not self._vad_hold_task:
+                    self._vad_hold_task = self.create_task(
+                        self._vad_hold_timer_handler(), f"{self}::_vad_hold_timer_handler"
+                    )
+                return
             await self._report_user_turn_stopped()
+
+    async def _vad_hold_timer_handler(self):
+        await asyncio.sleep(self._vad_hold_timeout)
+        self._vad_hold_task = None
+        if self._turn_open and self._external_stop_received and not self._turn_announced_elsewhere:
+            await self._report_user_turn_stopped()
+
+    async def _cancel_vad_hold_timer(self):
+        if self._vad_hold_task:
+            task, self._vad_hold_task = self._vad_hold_task, None
+            await self.cancel_task(task)

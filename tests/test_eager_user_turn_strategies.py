@@ -784,6 +784,66 @@ if __name__ == "__main__":
 class TestSpeechVoidsTheConfirmation(unittest.IsolatedAsyncioTestCase):
     """Speech after a confirmation voids the turn's answer, and the confirmation with it."""
 
+    async def test_vad_holds_commit_after_eager_speculation_starts(self):
+        strategy = EagerUserTurnStopStrategy(vad_hold_timeout=1.0)
+        await strategy.setup(frame_processor_setup(TaskManager()))
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.handle_user_turn_started()
+
+        speculations = []
+        decisions = []
+
+        @strategy.event_handler("on_user_turn_inference_triggered")
+        async def on_inference(_strategy, speculation):
+            speculations.append(speculation)
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_stopped(_strategy, params):
+            decisions.append(params)
+
+        await strategy.process_frame(ProposedUserStartedSpeakingFrame())
+        await strategy.process_frame(eager("Book a flight"))
+        await strategy.process_frame(final("Book a flight"))
+        await strategy.process_frame(ProposedUserStoppedSpeakingFrame())
+
+        self.assertEqual(len(speculations), 1)
+        self.assertEqual(decisions, [])
+
+        await strategy.process_frame(VADUserStoppedSpeakingFrame())
+        self.assertEqual(len(decisions), 1)
+        self.assertTrue(decisions[0].confirms_speculation)
+        await strategy.cleanup()
+
+    async def test_vad_hold_does_not_restore_a_withdrawn_prediction(self):
+        strategy = EagerUserTurnStopStrategy(vad_hold_timeout=1.0)
+        await strategy.setup(frame_processor_setup(TaskManager()))
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.handle_user_turn_started()
+
+        decisions = []
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_stopped(_strategy, params):
+            decisions.append(params)
+
+        await strategy.process_frame(ProposedUserStartedSpeakingFrame())
+        await strategy.process_frame(eager("I think"))
+        await strategy.process_frame(final("I think"))
+        await strategy.process_frame(ProposedUserStoppedSpeakingFrame())
+        self.assertIsNotNone(strategy._speculation)
+
+        await strategy.process_frame(UserTurnResponseCancelFrame())
+        self.assertIsNone(strategy._speculation)
+        await strategy.process_frame(ProposedUserStartedSpeakingFrame())
+        await strategy.process_frame(final("I will book tomorrow"))
+        await strategy.process_frame(ProposedUserStoppedSpeakingFrame())
+        self.assertEqual(decisions, [])
+
+        await strategy.process_frame(VADUserStoppedSpeakingFrame())
+        self.assertEqual(len(decisions), 1)
+        self.assertFalse(decisions[0].confirms_speculation)
+        await strategy.cleanup()
+
     async def test_a_decision_after_speech_confirms_nothing(self):
         strategy = EagerUserTurnStopStrategy()
         await strategy.setup(frame_processor_setup(TaskManager()))
