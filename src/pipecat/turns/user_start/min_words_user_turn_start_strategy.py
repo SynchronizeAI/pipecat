@@ -6,6 +6,8 @@
 
 """User turn start strategy based on a minimum number of words spoken by the user."""
 
+from collections.abc import Collection
+
 from loguru import logger
 
 from pipecat.frames.frames import (
@@ -14,7 +16,9 @@ from pipecat.frames.frames import (
     Frame,
     InterimTranscriptionFrame,
     TranscriptionFrame,
+    UserBackchannelFrame,
 )
+from pipecat.turns.user_start.barge_in_words import _classify_text
 from pipecat.turns.user_start.base_user_turn_start_strategy import BaseUserTurnStartStrategy
 
 
@@ -27,7 +31,16 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
 
     """
 
-    def __init__(self, *, min_words: int, use_interim: bool = True, **kwargs):
+    def __init__(
+        self,
+        *,
+        min_words: int,
+        use_interim: bool = True,
+        ack_tokens: Collection[str] = (),
+        interrupt_tokens: Collection[str] = (),
+        ignore_filler_only: bool = False,
+        **kwargs,
+    ):
         """Initialize the minimum words bot turn start strategy.
 
         Args:
@@ -35,12 +48,21 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
                 start of a user turn.
             use_interim: Whether to consider interim transcription frames for
                 earlier detection.
+            ack_tokens: Words that do not count during bot speech.
+            interrupt_tokens: Leading words that bypass the minimum threshold.
+            ignore_filler_only: Whether to discard filler-only text when idle.
             **kwargs: Additional keyword arguments.
         """
         super().__init__(**kwargs)
         self._min_words = min_words
         self._use_interim = use_interim
         self._bot_speaking = False
+        self._ack_tokens, self._interrupt_tokens = (
+            frozenset(ack_tokens),
+            frozenset(interrupt_tokens),
+        )
+        self._ignore_filler_only = ignore_filler_only
+        self.last_decision = {"words": 0, "class": "speech", "bot_active": False}
 
     async def handle_user_turn_started(self):
         """Ready the strategy for a new user turn.
@@ -94,18 +116,20 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         Args:
             frame: The transcription frame to be processed.
         """
-        min_words = self._min_words if self._bot_speaking else 1
-
-        word_count = len(frame.text.split())
-        should_trigger = word_count >= min_words
-        is_interim = isinstance(frame, InterimTranscriptionFrame)
-
-        logger.debug(
-            f"{self} should_trigger={should_trigger} num_spoken_words={word_count} "
-            f"min_words={min_words} bot_speaking={self._bot_speaking} interim_transcription={is_interim}"
+        self.last_decision, ack_only, filler_only, should_trigger = _classify_text(
+            frame.text,
+            self._bot_speaking,
+            self._min_words,
+            self._ack_tokens,
+            self._interrupt_tokens,
+            self._ignore_filler_only,
         )
+        is_interim = isinstance(frame, InterimTranscriptionFrame)
+        logger.debug(f"{self} decision={self.last_decision} interim_transcription={is_interim}")
 
-        if should_trigger:
-            await self.report_user_turn_started()
-        else:
+        if ack_only:
+            await self.push_frame(UserBackchannelFrame(frame.text, frame.user_id, frame.timestamp))
+        if ack_only or filler_only or not should_trigger:
             await self.trigger_reset_aggregation()
+        else:
+            await self.report_user_turn_started()
