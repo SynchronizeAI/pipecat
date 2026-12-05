@@ -57,6 +57,7 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         self._min_words = min_words
         self._use_interim = use_interim
         self._bot_speaking = False
+        self._pending_transcript = False
         self._ack_tokens, self._interrupt_tokens = (
             frozenset(ack_tokens),
             frozenset(interrupt_tokens),
@@ -71,6 +72,7 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         from the single-word interruption threshold.
         """
         self._bot_speaking = False
+        self._pending_transcript = False
 
     async def process_frame(self, frame: Frame):
         """Process an incoming frame to detect the start of a user turn.
@@ -101,14 +103,18 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         self._bot_speaking = True
 
     async def _handle_bot_stopped_speaking(self, frame: BotStoppedSpeakingFrame):
-        """Handle bot started speaking frame.
+        """Handle the bot stopping after a short user transcript.
 
-        If the bot is not speaking we want to interrupt if we get a single word.
+        A kept transcript becomes a noninterrupting turn after the bot finishes.
 
         Args:
             frame: The frame to be processed.
         """
         self._bot_speaking = False
+        if self._pending_transcript:
+            await self.report_user_turn_started(
+                enable_interruptions=False, user_speech_ended=True
+            )
 
     async def _handle_transcription(self, frame: TranscriptionFrame | InterimTranscriptionFrame):
         """Handle a transcription frame and check word count.
@@ -129,7 +135,15 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
 
         if ack_only:
             await self.push_frame(UserBackchannelFrame(frame.text, frame.user_id, frame.timestamp))
-        if ack_only or filler_only or not should_trigger:
+        if ack_only or filler_only:
+            self._pending_transcript = False
             await self.trigger_reset_aggregation()
+        elif not should_trigger:
+            if self._bot_speaking and self._ack_tokens and self.last_decision["words"]:
+                if isinstance(frame, TranscriptionFrame):
+                    self._pending_transcript = True
+            else:
+                await self.trigger_reset_aggregation()
         else:
+            self._pending_transcript = False
             await self.report_user_turn_started()

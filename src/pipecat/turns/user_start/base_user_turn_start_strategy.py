@@ -34,11 +34,14 @@ class UserTurnStartedParams:
             turn. False when the turn was already announced elsewhere — by a
             shared :class:`~pipecat.turns.user_turn_processor.UserTurnProcessor`,
             or by a service that emits turn frames rather than proposing them.
+        user_speech_ended: Whether the speech that caused the turn start has
+            already ended.
 
     """
 
     enable_interruptions: bool
     enable_user_speaking_frames: bool
+    user_speech_ended: bool = False
 
 
 class BaseUserTurnStartStrategy(BaseObject):
@@ -221,6 +224,7 @@ class BaseUserTurnStartStrategy(BaseObject):
         *,
         enable_interruptions: bool | None = None,
         enable_user_speaking_frames: bool | None = None,
+        user_speech_ended: bool = False,
     ):
         """Report that the user started, by firing ``on_user_turn_started``.
 
@@ -236,6 +240,9 @@ class BaseUserTurnStartStrategy(BaseObject):
                 :class:`~pipecat.frames.frames.UserStartedSpeakingFrame` for this
                 turn. Pass False when something else in the pipeline has already
                 emitted it.
+            user_speech_ended: Whether the speech that caused this start has
+                already ended. The controller then stops the turn immediately
+                unless the user is speaking again.
         """
         # Backward compatibility: a custom strategy may still override the
         # deprecated trigger_user_turn_started(), so its override gets the
@@ -247,11 +254,14 @@ class BaseUserTurnStartStrategy(BaseObject):
                 await self.trigger_user_turn_started(
                     enable_interruptions=enable_interruptions,
                     enable_user_speaking_frames=enable_user_speaking_frames,
+                    user_speech_ended=user_speech_ended,
                 )
             finally:
                 _running_override.reset(token)
         else:
-            await self._fire_user_turn_started(enable_interruptions, enable_user_speaking_frames)
+            await self._fire_user_turn_started(
+                enable_interruptions, enable_user_speaking_frames, user_speech_ended
+            )
 
     @deprecated(
         "`BaseUserTurnStartStrategy.trigger_user_turn_started` is deprecated since 1.15.0 and "
@@ -262,6 +272,7 @@ class BaseUserTurnStartStrategy(BaseObject):
         *,
         enable_interruptions: bool | None = None,
         enable_user_speaking_frames: bool | None = None,
+        user_speech_ended: bool = False,
     ):
         """Report that the user started.
 
@@ -275,15 +286,20 @@ class BaseUserTurnStartStrategy(BaseObject):
             enable_user_speaking_frames: Whether to emit
                 :class:`~pipecat.frames.frames.UserStartedSpeakingFrame` for this
                 turn.
+            user_speech_ended: Whether the speech that caused this start has
+                already ended.
         """
         # An override of this method reaches here through super(), so this
         # fires the event rather than handing the report back to it.
         if self._overrides_trigger_user_turn_started:
-            await self._fire_user_turn_started(enable_interruptions, enable_user_speaking_frames)
+            await self._fire_user_turn_started(
+                enable_interruptions, enable_user_speaking_frames, user_speech_ended
+            )
         else:
             await self.report_user_turn_started(
                 enable_interruptions=enable_interruptions,
                 enable_user_speaking_frames=enable_user_speaking_frames,
+                user_speech_ended=user_speech_ended,
             )
 
     async def trigger_reset_aggregation(self):
@@ -291,7 +307,10 @@ class BaseUserTurnStartStrategy(BaseObject):
         await self._call_event_handler("on_reset_aggregation")
 
     async def _fire_user_turn_started(
-        self, enable_interruptions: bool | None, enable_user_speaking_frames: bool | None
+        self,
+        enable_interruptions: bool | None,
+        enable_user_speaking_frames: bool | None,
+        user_speech_ended: bool = False,
     ):
         await self._call_event_handler(
             "on_user_turn_started",
@@ -306,5 +325,6 @@ class BaseUserTurnStartStrategy(BaseObject):
                     if enable_user_speaking_frames is None
                     else enable_user_speaking_frames
                 ),
+                user_speech_ended=user_speech_ended,
             ),
         )

@@ -75,7 +75,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
@@ -108,6 +108,7 @@ from pipecat.turns.user_start import (
     TranscriptionUserTurnStartStrategy,
     VADUserTurnStartStrategy,
 )
+from pipecat.turns.user_start.barge_in_words import ACKNOWLEDGEMENT_TOKENS
 from pipecat.turns.user_stop import (
     BaseUserTurnStopStrategy,
     ExternalUserTurnStopStrategy,
@@ -123,6 +124,7 @@ from pipecat.turns.user_turn_strategies import (
 )
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.text.base_text_aggregator import TextType
+from pipecat.workers.runner import WorkerRunner
 
 
 async def _until(predicate, *, timeout: float = 2.0) -> None:
@@ -149,6 +151,19 @@ class CompletionStopStrategy(BaseUserTurnStopStrategy):
             await self.report_user_turn_stopped()
 
 
+class OrderedMinWordsUserTurnStartStrategy(MinWordsUserTurnStartStrategy):
+    """Expose frame completion so tests can preserve input order across system frames."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.frame_events: dict[int, asyncio.Event] = {}
+
+    async def process_frame(self, frame: Frame):
+        await super().process_frame(frame)
+        if event := self.frame_events.get(id(frame)):
+            event.set()
+
+
 class EndAfterTurnStop(FrameProcessor):
     """Holds ``EndFrame`` until the turn stops, so ending the session can't stop it first."""
 
@@ -165,6 +180,128 @@ class EndAfterTurnStop(FrameProcessor):
 
 
 class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
+    async def _run_ordered_frames(self, pair, strategy, frames):
+        strategy.frame_events = {id(frame): asyncio.Event() for frame in frames}
+        worker = PipelineWorker(
+            Pipeline([pair.user(), pair.assistant()]),
+            cancel_on_idle_timeout=False,
+            params=PipelineParams(),
+        )
+        pipeline_started = asyncio.Event()
+
+        @worker.event_handler("on_pipeline_started")
+        async def _on_pipeline_started(_worker, _frame):
+            pipeline_started.set()
+
+        async def _push_frames():
+            await pipeline_started.wait()
+            for frame in frames:
+                await worker.queue_frame(frame)
+                await strategy.frame_events[id(frame)].wait()
+            await worker.queue_frame(EndFrame())
+
+        runner = WorkerRunner()
+        await runner.add_workers(worker)
+        await asyncio.gather(runner.run(), _push_frames())
+
+    async def test_short_transcript_during_bot_speech_is_answered_after_bot_stops(self):
+        context = LLMContext()
+        strategy = OrderedMinWordsUserTurnStartStrategy(min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS)
+        pair = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=UserTurnStrategies(
+                    start=[strategy],
+                    stop=[ExternalUserTurnStopStrategy(wait_for_transcript=False)],
+                ),
+            ),
+        )
+        user, assistant = pair
+        stopped: list[UserTurnStoppedMessage] = []
+
+        @user.event_handler("on_user_turn_stopped")
+        async def _on_stop(_aggregator, _strategy, message):
+            stopped.append(message)
+
+        await self._run_ordered_frames(
+            pair,
+            strategy,
+            [
+                BotStartedSpeakingFrame(),
+                TranscriptionFrame(text="555-0142", user_id="", timestamp="now"),
+                VADUserStoppedSpeakingFrame(),
+                BotStoppedSpeakingFrame(),
+            ],
+        )
+
+        self.assertEqual([message.content for message in stopped], ["555-0142"])
+        self.assertEqual(context.messages[-1]["content"], "555-0142")
+
+    async def test_kept_transcript_merges_with_speech_resumed_at_bot_stop(self):
+        context = LLMContext()
+        strategy = OrderedMinWordsUserTurnStartStrategy(min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS)
+        pair = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=UserTurnStrategies(
+                    start=[strategy],
+                    stop=[ExternalUserTurnStopStrategy(wait_for_transcript=False)],
+                ),
+            ),
+        )
+        user, assistant = pair
+        stopped: list[UserTurnStoppedMessage] = []
+
+        @user.event_handler("on_user_turn_stopped")
+        async def _on_stop(_aggregator, _strategy, message):
+            stopped.append(message)
+
+        await self._run_ordered_frames(
+            pair,
+            strategy,
+            [
+                BotStartedSpeakingFrame(),
+                TranscriptionFrame(text="555-0142", user_id="", timestamp="now"),
+                VADUserStoppedSpeakingFrame(),
+                VADUserStartedSpeakingFrame(),
+                BotStoppedSpeakingFrame(),
+                TranscriptionFrame(text="extension 9", user_id="", timestamp="later"),
+                VADUserStoppedSpeakingFrame(),
+            ],
+        )
+
+        self.assertEqual([message.content for message in stopped], ["555-0142 extension 9"])
+        self.assertEqual(context.messages[-1]["content"], "555-0142 extension 9")
+
+    async def test_acknowledgement_only_transcript_during_bot_speech_is_dropped(self):
+        context = LLMContext()
+        strategy = OrderedMinWordsUserTurnStartStrategy(
+            min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS
+        )
+        pair = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=UserTurnStrategies(
+                    start=[strategy],
+                    stop=[ExternalUserTurnStopStrategy(wait_for_transcript=False)],
+                ),
+            ),
+        )
+        user, assistant = pair
+
+        await self._run_ordered_frames(
+            pair,
+            strategy,
+            [
+                BotStartedSpeakingFrame(),
+                TranscriptionFrame(text="yeah", user_id="", timestamp="now"),
+                VADUserStoppedSpeakingFrame(),
+                BotStoppedSpeakingFrame(),
+            ],
+        )
+
+        self.assertEqual(context.messages, [])
+
     async def test_llm_run(self):
         context = LLMContext()
 

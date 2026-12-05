@@ -43,7 +43,7 @@ def _starts_with_token(text: str, tokens: set[str] | frozenset[str]) -> bool:
 
 def _classify_text(text, bot_active, min_words, ack_tokens, interrupt_tokens, ignore_filler_only):
     ack = bot_active and _covered(text, ack_tokens)
-    filler = not bot_active and ignore_filler_only and _covered(text, FILLER_TOKENS)
+    filler = (bot_active or ignore_filler_only) and _covered(text, FILLER_TOKENS)
     interruption = bot_active and _starts_with_token(text, interrupt_tokens)
     words = _unmatched_words(text, ack_tokens) if bot_active and ack_tokens else len(text.split())
     cls = (
