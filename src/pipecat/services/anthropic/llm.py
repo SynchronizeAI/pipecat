@@ -635,8 +635,8 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
             response = await self._create_message_stream(self._client.beta.messages.create, params)
 
             # Function calling
-            tool_use_block = None
-            json_accumulator = ""
+            tool_use_blocks = {}
+            json_accumulators = {}
 
             function_calls = []
             async for event in response:
@@ -651,8 +651,9 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
                     if hasattr(event.delta, "text"):
                         await self._push_llm_text(event.delta.text)
                         completion_tokens_estimate += self._estimate_tokens(event.delta.text)
-                    elif hasattr(event.delta, "partial_json") and tool_use_block:
-                        json_accumulator += event.delta.partial_json
+                    elif hasattr(event.delta, "partial_json"):
+                        if event.index in json_accumulators:
+                            json_accumulators[event.index] += event.delta.partial_json
                         completion_tokens_estimate += self._estimate_tokens(
                             event.delta.partial_json
                         )
@@ -666,8 +667,8 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
                         # the call itself is what the caller gets and TTFAT ends
                         # here rather than going unmeasured.
                         await self.stop_ttfat_metrics()
-                        tool_use_block = event.content_block
-                        json_accumulator = ""
+                        tool_use_blocks[event.index] = event.content_block
+                        json_accumulators[event.index] = ""
                     elif event.content_block.type == "thinking":
                         await self.push_frame(
                             LLMThoughtStartFrame(
@@ -680,7 +681,8 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
                     and hasattr(event.delta, "stop_reason")
                     and event.delta.stop_reason == "tool_use"
                 ):
-                    if tool_use_block:
+                    for index, tool_use_block in tool_use_blocks.items():
+                        json_accumulator = json_accumulators[index]
                         args = json.loads(json_accumulator) if json_accumulator else {}
                         function_calls.append(
                             FunctionCallFromLLM(
