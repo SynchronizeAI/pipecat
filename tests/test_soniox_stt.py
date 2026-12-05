@@ -331,6 +331,29 @@ async def test_soniox_endpoint_vad_stop_speculates_without_sending_finalize(monk
 
 
 @pytest.mark.asyncio
+async def test_soniox_does_not_speculate_when_partial_ends_in_a_number(monkeypatch):
+    events = []
+    service = _instrumented_service(
+        monkeypatch,
+        events,
+        vad_force_turn_endpoint=False,
+        enable_eager_end_of_turn=True,
+    )
+    service._final_transcription_buffer = [{"text": "번호는 ", "is_final": True}]
+    service._last_non_final_transcription = [{"text": "여덟.", "is_final": False}]
+
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+
+    assert not any(event == ("push", EagerTranscriptionFrame) for event in events)
+    assert service._eager_prediction_count == 0
+
+    service._final_transcription_buffer = [{"text": "Hello ", "is_final": True}]
+    service._last_non_final_transcription = [{"text": "there", "is_final": False}]
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    assert any(event == ("push", EagerTranscriptionFrame) for event in events)
+
+
+@pytest.mark.asyncio
 async def test_soniox_cancels_eager_turn_on_changed_tokens_and_vad_start(monkeypatch):
     events = []
     service = _instrumented_service(
@@ -370,7 +393,7 @@ async def test_soniox_limits_each_uncommitted_turn_to_three_speculations(monkeyp
         enable_eager_end_of_turn=True,
     )
 
-    for text in ("하나", "둘", "셋", "넷"):
+    for text in ("가나다", "라마바", "사아자", "차카타"):
         service._final_transcription_buffer = [{"text": text, "is_final": True}]
         await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
 

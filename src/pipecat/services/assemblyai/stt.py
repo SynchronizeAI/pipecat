@@ -44,6 +44,7 @@ from pipecat.services.stt_service import SegmentedSTTService, WebsocketSTTServic
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.turns.eager_end_of_turn_mixin import EagerEndOfTurnSTTServiceMixin
 from pipecat.turns.user_stop import NormalizedMatch
+from pipecat.utils.text.trailing_number import ends_with_number
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
@@ -81,6 +82,7 @@ U3_PRO_MODEL_PREFIXES = (
 # them applies to the live session. Every other setting is a connect-time query
 # parameter and only takes effect on a new connection.
 HOT_UPDATABLE_SETTINGS = frozenset({"agent_context", "language_codes"})
+LOCAL_UPDATABLE_SETTINGS = frozenset({"number_hold_ms"})
 
 # Longest declared-language list the streaming API accepts. The Sync API sets no
 # such limit, so it prepares its codes without a cap.
@@ -291,6 +293,8 @@ class AssemblyAISTTSettings(STTSettings):
             "max_accuracy". Only applicable to U3 Pro models; the server defaults
             to "balanced" and rejects this parameter for other models. Defaults
             to None (not sent).
+        number_hold_ms: Extra maximum silence after a partial ends in a number.
+            Defaults to 0 (disabled).
     """
 
     formatted_finals: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -322,6 +326,7 @@ class AssemblyAISTTSettings(STTSettings):
     mode: Literal["min_latency", "balanced", "max_accuracy"] | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
+    number_hold_ms: int | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class AssemblyAISTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
@@ -434,6 +439,7 @@ class AssemblyAISTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
             voice_focus=None,
             voice_focus_threshold=None,
             mode=None,
+            number_hold_ms=0,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -618,6 +624,7 @@ class AssemblyAISTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
         # Warn only once if update_agent_context is called on a non-U3 Pro
         # model (the observer would otherwise warn on every bot turn).
         self._agent_context_warned = False
+        self._number_hold_base_ms: int | None = None
 
         # Same, for a language re-steer on a model that can't be steered — a
         # language-switching bot would otherwise warn on every attempt.
@@ -725,7 +732,7 @@ class AssemblyAISTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
         if not changed:
             return changed
 
-        if set(changed) - HOT_UPDATABLE_SETTINGS:
+        if set(changed) - HOT_UPDATABLE_SETTINGS - LOCAL_UPDATABLE_SETTINGS:
             # A connect-time-only field changed (they become WS query params,
             # which can only be set when the connection is opened). Reconnect;
             # the new connection's URL re-seeds the hot-updatable fields too.
@@ -765,6 +772,26 @@ class AssemblyAISTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
         await self._send_update_configuration(
             language_codes=_prepare_language_codes(language_codes)
         )
+
+    async def _hold_number_turn(self):
+        """Extend the active endpoint timeout once for a number-ending partial."""
+        hold_ms = self._settings.number_hold_ms
+        if self._vad_force_turn_endpoint or not isinstance(hold_ms, int) or hold_ms <= 0:
+            return
+        if self._number_hold_base_ms is None:
+            base_ms = self._settings.max_turn_silence
+            if not isinstance(base_ms, int):
+                base_ms = {"min_latency": 640, "max_accuracy": 2560}.get(self._settings.mode, 1280)
+                if self._settings.speaker_labels:
+                    base_ms = 768
+            self._number_hold_base_ms = base_ms
+            await self._send_update_configuration(max_turn_silence=base_ms + hold_ms)
+
+    async def _restore_number_hold(self):
+        """Restore the configured endpoint timeout after the held turn ends."""
+        if self._number_hold_base_ms is not None:
+            await self._send_update_configuration(max_turn_silence=self._number_hold_base_ms)
+            self._number_hold_base_ms = None
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the service and connect.
@@ -1201,6 +1228,8 @@ class AssemblyAISTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
             - end_of_turn → TranscriptionFrame + UserStoppedSpeakingFrame
             - else → InterimTranscriptionFrame
         """
+        if message.end_of_turn:
+            await self._restore_number_hold()
         if not message.transcript:
             return
 
@@ -1231,6 +1260,8 @@ class AssemblyAISTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
         is_final_turn = message.end_of_turn and (
             not self._settings.format_turns or message.turn_is_formatted
         )
+        if not message.end_of_turn and ends_with_number(transcript_text):
+            await self._hold_number_turn()
 
         if self._vad_force_turn_endpoint:
             # --- Pipecat turn detection mode ---
@@ -1322,6 +1353,8 @@ class AssemblyAISTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
         ):
             await self._cancel_eager_end_of_turn()
             self._eager_transcript = ""
+        if ends_with_number(transcript):
+            return
         if self._eager_prediction_count >= 3 or not message.words:
             return
         if abs(self._vad_speech_end_ms - message.words[-1].end) > 100:
