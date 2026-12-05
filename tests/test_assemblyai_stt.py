@@ -1294,6 +1294,72 @@ async def test_assemblyai_eager_turn_uses_vad_audio_time_and_replaces_changed_pa
 
 
 @pytest.mark.asyncio
+async def test_assemblyai_number_hold_updates_and_restores_max_silence(monkeypatch):
+    service = AssemblyAISTTService(
+        api_key="test-key",
+        vad_force_turn_endpoint=False,
+        enable_eager_end_of_turn=True,
+        settings=AssemblyAISTTService.Settings(max_turn_silence=900, number_hold_ms=2000),
+    )
+    updates = []
+    pushed = []
+
+    async def record_update(**fields):
+        updates.append(fields)
+
+    async def record_push(frame, direction=None):
+        pushed.append(frame)
+
+    async def noop(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(service, "_send_update_configuration", record_update)
+    monkeypatch.setattr(service, "push_frame", record_push)
+    monkeypatch.setattr(service, "broadcast_frame", noop)
+    monkeypatch.setattr(service, "emit_stt_usage_metrics", noop)
+    monkeypatch.setattr(service, "_trace_transcription", noop)
+    monkeypatch.setattr(service, "_audio_ms_sent", 1000)
+    service._vad_speech_end_ms = 950
+
+    await service._handle_transcription(_turn("It's five oh three.", word_end=950))
+    await service._handle_transcription(_turn("It's five oh three.", word_end=955))
+
+    assert updates == [{"max_turn_silence": 2900}]
+    assert not any(isinstance(frame, EagerTranscriptionFrame) for frame in pushed)
+
+    await service._handle_transcription(
+        _turn("It's five oh three, four.", word_end=1000, end_of_turn=True, formatted=True)
+    )
+    assert updates == [{"max_turn_silence": 2900}, {"max_turn_silence": 900}]
+    assert service._number_hold_base_ms is None
+
+    service._vad_speech_end_ms = 1000
+    await service._handle_transcription(_turn("Hello there.", word_end=1000))
+    assert len(updates) == 2
+    assert any(isinstance(frame, EagerTranscriptionFrame) for frame in pushed)
+
+
+@pytest.mark.asyncio
+async def test_assemblyai_number_hold_is_disabled_by_default(monkeypatch):
+    service = AssemblyAISTTService(
+        api_key="test-key",
+        vad_force_turn_endpoint=False,
+        settings=AssemblyAISTTService.Settings(max_turn_silence=900),
+    )
+    updates = []
+
+    async def record_update(**fields):
+        updates.append(fields)
+
+    monkeypatch.setattr(service, "_send_update_configuration", record_update)
+    await service._handle_transcription(_turn("It's five oh three.", word_end=0))
+
+    assert service._settings.number_hold_ms == 0
+    assert updates == []
+    assert service._number_hold_base_ms is None
+
+
+@pytest.mark.asyncio
 async def test_assemblyai_counts_sent_audio_and_resets_after_reconnect(monkeypatch):
     service = AssemblyAISTTService(api_key="test-key", sample_rate=8000)
     service._sample_rate = 8000
@@ -1330,7 +1396,7 @@ async def test_assemblyai_eager_turn_rejects_distant_words_and_caps_predictions(
     monkeypatch.setattr(service, "push_frame", fake_push_frame)
     await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
     await service._handle_transcription(_turn("too early", word_end=850))
-    for text in ("one", "two", "three", "four"):
+    for text in ("alpha", "beta", "gamma", "delta"):
         await service._handle_transcription(_turn(text, word_end=1000))
 
     assert len([f for f in pushed if isinstance(f, EagerTranscriptionFrame)]) == 3

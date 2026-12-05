@@ -38,6 +38,7 @@ from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.turns.eager_end_of_turn_mixin import EagerEndOfTurnSTTServiceMixin
 from pipecat.turns.user_stop import NormalizedMatch
 from pipecat.utils.deprecation import deprecated
+from pipecat.utils.text.trailing_number import ends_with_number
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
@@ -587,7 +588,7 @@ class SonioxSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
                     self._eager_transcript, text
                 ):
                     await self._cancel_eager_end_of_turn()
-                if not self.eager_end_of_turn_pending:
+                if not self.eager_end_of_turn_pending and not ends_with_number(text):
                     await self._push_eager_end_of_turn(text, user_id=self._user_id)
                     self._eager_transcript = text
                     self._eager_prediction_count += 1
