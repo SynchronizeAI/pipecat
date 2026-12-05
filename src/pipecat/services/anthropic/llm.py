@@ -28,6 +28,7 @@ from pipecat.adapters.llm.services.anthropic_adapter import (
     anthropic_is_given,
 )
 from pipecat.frames.frames import (
+    BotStoppedSpeakingFrame,
     Frame,
     LLMContextFrame,
     LLMEnablePromptCachingFrame,
@@ -45,6 +46,7 @@ from pipecat.services.settings import LLMSettings
 from pipecat.utils.deprecation import deprecated
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.http import TIMEOUT_EXCEPTIONS
+from pipecat.utils.text.alnum_utils import has_alnum
 from pipecat.utils.tracing.service_decorators import traced_llm
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
@@ -580,6 +582,8 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
 
     @traced_llm
     async def _process_context(self, context: LLMContext):
+        response_generation = self._begin_tool_response()
+        generated_content = ""
         # Usage tracking. We track the usage reported by Anthropic in prompt_tokens and
         # completion_tokens. We also estimate the completion tokens from output text
         # and use that estimate if we are interrupted, because we almost certainly won't
@@ -649,6 +653,7 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
 
                 if event.type == "content_block_delta":
                     if hasattr(event.delta, "text"):
+                        generated_content += event.delta.text
                         await self._push_llm_text(event.delta.text)
                         completion_tokens_estimate += self._estimate_tokens(event.delta.text)
                     elif hasattr(event.delta, "partial_json"):
@@ -717,7 +722,11 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
                     if usage.output_tokens_details:
                         reasoning_tokens = usage.output_tokens_details.thinking_tokens
 
-            await self.run_function_calls(function_calls)
+            await self._run_or_defer_function_calls(
+                function_calls,
+                text_generated=has_alnum(generated_content),
+                response_generation=response_generation,
+            )
 
         except asyncio.CancelledError:
             # If we're interrupted, we won't get a complete usage report. So set our flag to use the
@@ -785,7 +794,10 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
         """
         await super().process_frame(frame, direction)
 
-        if isinstance(frame, LLMContextFrame):
+        if isinstance(frame, BotStoppedSpeakingFrame):
+            await self._run_pending_node_transition_function_calls(frame)
+            await self.push_frame(frame, direction)
+        elif isinstance(frame, LLMContextFrame):
             await self._process_context(frame.context)
         elif isinstance(frame, LLMEnablePromptCachingFrame):
             logger.debug(f"Setting enable prompt caching to: [{frame.enable}]")
