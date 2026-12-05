@@ -10,16 +10,33 @@ import asyncio
 import io
 import json
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 from loguru import logger
+from websockets.protocol import State
 
-from pipecat.frames.frames import ProposedUserStartedSpeakingFrame
-from pipecat.services.assemblyai.models import AssemblyAIConnectionParams, TerminationMessage
+from pipecat.frames.frames import (
+    EagerTranscriptionFrame,
+    ProposedUserStartedSpeakingFrame,
+    UserTurnResponseCancelFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.assemblyai.models import (
+    AssemblyAIConnectionParams,
+    TerminationMessage,
+    TurnMessage,
+)
 from pipecat.services.assemblyai.stt import AssemblyAISTTService, is_u3_pro_model
 from pipecat.transcriptions.language import Language
-from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+from pipecat.turns.user_turn_strategies import (
+    EagerUserTurnStrategies,
+    ExternalUserTurnStrategies,
+)
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
@@ -1228,6 +1245,138 @@ def test_should_interrupt_rides_on_recommended_strategies():
         strategies = service.service_metadata_frame().user_turn_strategies
         assert isinstance(strategies, ExternalUserTurnStrategies)
         assert strategies.enable_interruptions is should_interrupt
+
+
+def _turn(transcript, *, word_end, end_of_turn=False, formatted=False):
+    return TurnMessage(
+        type="Turn",
+        turn_order=1,
+        turn_is_formatted=formatted,
+        end_of_turn=end_of_turn,
+        transcript=transcript,
+        end_of_turn_confidence=0.5,
+        words=[
+            {
+                "start": word_end - 100,
+                "end": word_end,
+                "text": transcript,
+                "confidence": 1.0,
+                "word_is_final": True,
+            }
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_assemblyai_eager_turn_uses_vad_audio_time_and_replaces_changed_partials(
+    monkeypatch,
+):
+    service = AssemblyAISTTService(
+        api_key="test-key", vad_force_turn_endpoint=False, enable_eager_end_of_turn=True
+    )
+    service._audio_ms_sent = 1000
+    pushed = []
+
+    async def fake_push_frame(frame, direction=None):
+        pushed.append(frame)
+
+    monkeypatch.setattr(service, "push_frame", fake_push_frame)
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await service._handle_transcription(_turn("Hello", word_end=950))
+    await service._handle_transcription(_turn("Hello there", word_end=990))
+
+    predictions = [frame for frame in pushed if isinstance(frame, EagerTranscriptionFrame)]
+    withdrawals = [frame for frame in pushed if isinstance(frame, UserTurnResponseCancelFrame)]
+    assert [frame.text for frame in predictions] == ["Hello", "Hello there"]
+    assert len(withdrawals) == 1
+    assert service._eager_prediction_count == 2
+    assert service.eager_end_of_turn_pending
+
+
+@pytest.mark.asyncio
+async def test_assemblyai_counts_sent_audio_and_resets_after_reconnect(monkeypatch):
+    service = AssemblyAISTTService(api_key="test-key", sample_rate=8000)
+    service._sample_rate = 8000
+    service._chunk_size_bytes = 800
+    service._websocket = SimpleNamespace(state=State.OPEN, send=AsyncMock())
+
+    async for _ in service.run_stt(b"\0" * 1600):
+        pass
+
+    assert service._audio_ms_sent == 100
+    service._audio_ms_sent = 125
+    service._websocket = SimpleNamespace(state=State.CLOSED)
+
+    async def fake_connect(*args, **kwargs):
+        return SimpleNamespace(state=State.OPEN, send=AsyncMock())
+
+    monkeypatch.setattr(service, "_websocket_connect", fake_connect)
+    await service._connect_websocket()
+
+    assert service._audio_ms_sent == 0
+
+
+@pytest.mark.asyncio
+async def test_assemblyai_eager_turn_rejects_distant_words_and_caps_predictions(monkeypatch):
+    service = AssemblyAISTTService(
+        api_key="test-key", vad_force_turn_endpoint=False, enable_eager_end_of_turn=True
+    )
+    service._audio_ms_sent = 1000
+    pushed = []
+
+    async def fake_push_frame(frame, direction=None):
+        pushed.append(frame)
+
+    monkeypatch.setattr(service, "push_frame", fake_push_frame)
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await service._handle_transcription(_turn("too early", word_end=850))
+    for text in ("one", "two", "three", "four"):
+        await service._handle_transcription(_turn(text, word_end=1000))
+
+    assert len([f for f in pushed if isinstance(f, EagerTranscriptionFrame)]) == 3
+    assert service._eager_prediction_count == 3
+    assert not service.eager_end_of_turn_pending
+
+
+@pytest.mark.asyncio
+async def test_assemblyai_cancels_on_vad_start_and_clears_on_commit(monkeypatch):
+    service = AssemblyAISTTService(
+        api_key="test-key", vad_force_turn_endpoint=False, enable_eager_end_of_turn=True
+    )
+    service._audio_ms_sent = 1000
+    pushed = []
+
+    async def fake_push_frame(frame, direction=None):
+        pushed.append(frame)
+
+    async def fake_noop(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(service, "push_frame", fake_push_frame)
+    monkeypatch.setattr(service, "emit_stt_usage_metrics", fake_noop)
+    monkeypatch.setattr(service, "_trace_transcription", fake_noop)
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await service._handle_transcription(_turn("Hello", word_end=1000))
+    await service.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    assert not service.eager_end_of_turn_pending
+    assert any(isinstance(frame, UserTurnResponseCancelFrame) for frame in pushed)
+
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await service._handle_transcription(
+        _turn("Hello", word_end=1000, end_of_turn=True, formatted=True)
+    )
+    assert not service.eager_end_of_turn_pending
+    assert service._eager_prediction_count == 0
+
+
+def test_assemblyai_eager_metadata_recommends_eager_turn_strategy():
+    service = AssemblyAISTTService(
+        api_key="test-key", vad_force_turn_endpoint=False, enable_eager_end_of_turn=True
+    )
+
+    assert isinstance(
+        service.service_metadata_frame().user_turn_strategies, EagerUserTurnStrategies
+    )
 
 
 if __name__ == "__main__":

@@ -35,7 +35,8 @@ from pipecat.services.soniox.errors import classify_error_code
 from pipecat.services.stt_latency import SONIOX_TTFS_P99
 from pipecat.services.stt_service import WebsocketSTTService
 from pipecat.transcriptions.language import Language, resolve_language
-from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+from pipecat.turns.eager_end_of_turn_mixin import EagerEndOfTurnSTTServiceMixin
+from pipecat.turns.user_stop import NormalizedMatch
 from pipecat.utils.deprecation import deprecated
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
@@ -283,7 +284,13 @@ def _move_language_to_hints(delta: SonioxSTTSettings) -> None:
     delta.language = NOT_GIVEN
 
 
-class SonioxSTTService(WebsocketSTTService):
+class _SonioxWhitespaceMatch(NormalizedMatch):
+    @staticmethod
+    def _normalize(text: str) -> str:
+        return "".join(NormalizedMatch._normalize(text).split())
+
+
+class SonioxSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
     """Speech-to-Text service using Soniox's WebSocket API.
 
     This service connects to Soniox's WebSocket API for real-time transcription
@@ -397,6 +404,7 @@ class SonioxSTTService(WebsocketSTTService):
             _move_language_to_hints(settings)
             default_settings.apply_update(settings)
 
+        kwargs.setdefault("eager_match_policy", _SonioxWhitespaceMatch())
         super().__init__(
             sample_rate=sample_rate,
             ttfs_p99_latency=ttfs_p99_latency,
@@ -416,7 +424,10 @@ class SonioxSTTService(WebsocketSTTService):
         self._num_channels = num_channels
 
         self._final_transcription_buffer = []
+        self._last_non_final_transcription = []
         self._last_tokens_received: float | None = None
+        self._eager_transcript = ""
+        self._eager_prediction_count = 0
 
         # Turn tracking for Soniox turn-detection mode.
         self._user_turn_open = False
@@ -443,8 +454,8 @@ class SonioxSTTService(WebsocketSTTService):
         """
         frame = super().service_metadata_frame()
         if not self._vad_force_turn_endpoint:
-            frame.user_turn_strategies = ExternalUserTurnStrategies(
-                enable_interruptions=self._should_interrupt,
+            frame.user_turn_strategies = self.recommended_user_turn_strategies(
+                enable_interruptions=self._should_interrupt
             )
         return frame
 
@@ -565,7 +576,21 @@ class SonioxSTTService(WebsocketSTTService):
             # full network round-trip plus model TTFB later and remains the
             # fallback when no VAD analyzer is configured. No-op in Pipecat
             # mode or mid-turn.
+            await self._cancel_eager_end_of_turn()
+            self._eager_transcript = ""
             await self._user_turn_started()
+        elif isinstance(frame, VADUserStoppedSpeakingFrame) and not self._vad_force_turn_endpoint:
+            text = "".join(token["text"] for token in self._final_transcription_buffer)
+            text += "".join(token["text"] for token in self._last_non_final_transcription)
+            if text and self._eager_prediction_count < 3:
+                if self.eager_end_of_turn_pending and not _SonioxWhitespaceMatch().matches(
+                    self._eager_transcript, text
+                ):
+                    await self._cancel_eager_end_of_turn()
+                if not self.eager_end_of_turn_pending:
+                    await self._push_eager_end_of_turn(text, user_id=self._user_id)
+                    self._eager_transcript = text
+                    self._eager_prediction_count += 1
         elif isinstance(frame, VADUserStoppedSpeakingFrame) and self._vad_force_turn_endpoint:
             # Send finalize message to Soniox so we get the final tokens asap.
             if self._websocket and self._websocket.state is State.OPEN:
@@ -693,6 +718,7 @@ class SonioxSTTService(WebsocketSTTService):
         """
         # Transcription frame will be only sent after we get the "endpoint" event.
         self._final_transcription_buffer = []
+        self._last_non_final_transcription = []
 
         async def send_endpoint_transcript():
             if self._final_transcription_buffer:
@@ -715,6 +741,10 @@ class SonioxSTTService(WebsocketSTTService):
                 )
                 await self._handle_transcription(text, is_final=True, language=language)
                 self._final_transcription_buffer = []
+            self._clear_eager_end_of_turn()
+            self._last_non_final_transcription = []
+            self._eager_transcript = ""
+            self._eager_prediction_count = 0
 
         async def finalize_turn():
             await send_endpoint_transcript()
@@ -760,6 +790,14 @@ class SonioxSTTService(WebsocketSTTService):
                     non_final_text = "".join(
                         map(lambda token: token["text"], non_final_transcription)
                     )
+                    if tokens:
+                        self._last_non_final_transcription = non_final_transcription
+                        text = final_text + non_final_text
+                        if self.eager_end_of_turn_pending and not _SonioxWhitespaceMatch().matches(
+                            self._eager_transcript, text
+                        ):
+                            await self._cancel_eager_end_of_turn()
+                            self._eager_transcript = ""
 
                     await self.push_frame(
                         InterimTranscriptionFrame(

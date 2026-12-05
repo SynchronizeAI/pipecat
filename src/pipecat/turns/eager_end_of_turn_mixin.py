@@ -128,6 +128,8 @@ class EagerEndOfTurnSTTServiceMixin(FrameProcessor):
         if not self._enable_eager_end_of_turn:
             return
 
+        if self._eager_end_of_turn_pending:
+            await self._cancel_eager_end_of_turn()
         self._eager_end_of_turn_pending = True
         logger.trace(f"{self}: eager end of turn: [{transcript}]")
         await self.push_frame(

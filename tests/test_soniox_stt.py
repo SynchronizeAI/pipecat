@@ -12,11 +12,13 @@ from websockets.protocol import State
 
 from pipecat.frames.frames import (
     CancelFrame,
+    EagerTranscriptionFrame,
     EndFrame,
     InterimTranscriptionFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     TranscriptionFrame,
+    UserTurnResponseCancelFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
@@ -29,7 +31,7 @@ from pipecat.services.soniox.stt import (
     language_to_soniox_language,
 )
 from pipecat.transcriptions.language import Language
-from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+from pipecat.turns.user_turn_strategies import EagerUserTurnStrategies, ExternalUserTurnStrategies
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
@@ -289,6 +291,99 @@ def test_soniox_should_interrupt_rides_on_recommended_strategies():
         strategies = service.service_metadata_frame().user_turn_strategies
         assert isinstance(strategies, ExternalUserTurnStrategies)
         assert strategies.enable_interruptions is should_interrupt
+
+
+@pytest.mark.asyncio
+async def test_soniox_endpoint_vad_stop_speculates_without_sending_finalize(monkeypatch):
+    events = []
+    service = _instrumented_service(
+        monkeypatch,
+        events,
+        vad_force_turn_endpoint=False,
+        enable_eager_end_of_turn=True,
+    )
+    pushed = []
+
+    async def fake_push_frame(frame, direction=None):
+        pushed.append(frame)
+        events.append(("push", type(frame)))
+
+    monkeypatch.setattr(service, "push_frame", fake_push_frame)
+    websocket = _FakeWebsocket([])
+    service._websocket = websocket
+    service._final_transcription_buffer = [{"text": "안녕하세요 ", "is_final": True}]
+    service._last_non_final_transcription = [{"text": "여러분", "is_final": False}]
+
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+
+    eager = next(frame for frame in pushed if isinstance(frame, EagerTranscriptionFrame))
+    assert eager.text == "안녕하세요 여러분"
+    assert websocket.send.await_count == 0
+    assert isinstance(
+        service.service_metadata_frame().user_turn_strategies, EagerUserTurnStrategies
+    )
+    service._websocket = _FakeWebsocket(
+        [json.dumps({"tokens": [{"text": END_TOKEN, "is_final": True}]})]
+    )
+    await service._receive_messages()
+    assert not service.eager_end_of_turn_pending
+    assert service._eager_prediction_count == 0
+
+
+@pytest.mark.asyncio
+async def test_soniox_cancels_eager_turn_on_changed_tokens_and_vad_start(monkeypatch):
+    events = []
+    service = _instrumented_service(
+        monkeypatch,
+        events,
+        vad_force_turn_endpoint=False,
+        enable_eager_end_of_turn=True,
+    )
+    service._final_transcription_buffer = [{"text": "안녕하세요", "is_final": True}]
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    service._websocket = _FakeWebsocket(
+        [
+            json.dumps({"tokens": [{"text": "친구", "is_final": False}]}),
+            json.dumps({"tokens": [], "finished": True}),
+        ]
+    )
+
+    await service._receive_messages()
+
+    assert any(event == ("push", UserTurnResponseCancelFrame) for event in events)
+    assert not service.eager_end_of_turn_pending
+
+    service._final_transcription_buffer = [{"text": "안녕하세요", "is_final": True}]
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await service.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    assert not service.eager_end_of_turn_pending
+    assert len([event for event in events if event == ("push", UserTurnResponseCancelFrame)]) == 2
+
+
+@pytest.mark.asyncio
+async def test_soniox_limits_each_uncommitted_turn_to_three_speculations(monkeypatch):
+    events = []
+    service = _instrumented_service(
+        monkeypatch,
+        events,
+        vad_force_turn_endpoint=False,
+        enable_eager_end_of_turn=True,
+    )
+
+    for text in ("하나", "둘", "셋", "넷"):
+        service._final_transcription_buffer = [{"text": text, "is_final": True}]
+        await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+
+    assert len([event for event in events if event == ("push", EagerTranscriptionFrame)]) == 3
+    assert len([event for event in events if event == ("push", UserTurnResponseCancelFrame)]) == 2
+    assert service._eager_prediction_count == 3
+    assert service.eager_end_of_turn_pending
+
+
+def test_soniox_eager_match_ignores_korean_whitespace():
+    from pipecat.services.soniox.stt import _SonioxWhitespaceMatch
+
+    assert _SonioxWhitespaceMatch().matches("안녕하세요 여러분", "안녕하세요여러분")
 
 
 def test_soniox_pipecat_mode_recommends_no_strategies():

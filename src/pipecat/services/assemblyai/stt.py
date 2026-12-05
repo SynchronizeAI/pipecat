@@ -42,7 +42,8 @@ from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import ASSEMBLYAI_SYNC_TTFS_P99, ASSEMBLYAI_TTFS_P99
 from pipecat.services.stt_service import SegmentedSTTService, WebsocketSTTService
 from pipecat.transcriptions.language import Language, resolve_language
-from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+from pipecat.turns.eager_end_of_turn_mixin import EagerEndOfTurnSTTServiceMixin
+from pipecat.turns.user_stop import NormalizedMatch
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
@@ -323,7 +324,7 @@ class AssemblyAISTTSettings(STTSettings):
     )
 
 
-class AssemblyAISTTService(WebsocketSTTService):
+class AssemblyAISTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
     """AssemblyAI real-time speech-to-text service.
 
     Provides real-time speech transcription using AssemblyAI's WebSocket API.
@@ -607,6 +608,10 @@ class AssemblyAISTTService(WebsocketSTTService):
         self._audio_buffer = bytearray()
         self._chunk_size_ms = 50
         self._chunk_size_bytes = 0
+        self._audio_ms_sent = 0.0
+        self._vad_speech_end_ms: float | None = None
+        self._eager_transcript = ""
+        self._eager_prediction_count = 0
 
         self._user_speaking = False
 
@@ -686,8 +691,8 @@ class AssemblyAISTTService(WebsocketSTTService):
         """
         frame = super().service_metadata_frame()
         if not self._vad_force_turn_endpoint:
-            frame.user_turn_strategies = ExternalUserTurnStrategies(
-                enable_interruptions=self._should_interrupt,
+            frame.user_turn_strategies = self.recommended_user_turn_strategies(
+                enable_interruptions=self._should_interrupt
             )
         return frame
 
@@ -806,6 +811,11 @@ class AssemblyAISTTService(WebsocketSTTService):
                 self._audio_buffer = self._audio_buffer[self._chunk_size_bytes :]
                 try:
                     await self._websocket.send(chunk)
+                    self._audio_ms_sent += (
+                        len(chunk)
+                        * 1000
+                        / (self.sample_rate * (2 if self._encoding == "pcm_s16le" else 1))
+                    )
                 except Exception as e:
                     logger.warning(f"{self}: send failed: {e}")
                     break
@@ -820,7 +830,12 @@ class AssemblyAISTTService(WebsocketSTTService):
             direction: Direction of frame processing.
         """
         await super().process_frame(frame, direction)
-        if isinstance(frame, VADUserStoppedSpeakingFrame):
+        if isinstance(frame, VADUserStartedSpeakingFrame):
+            await self._cancel_eager_end_of_turn()
+            self._vad_speech_end_ms = None
+            self._eager_transcript = ""
+        elif isinstance(frame, VADUserStoppedSpeakingFrame):
+            self._vad_speech_end_ms = self._audio_ms_sent
             if (
                 self._vad_force_turn_endpoint
                 and self._websocket
@@ -1014,7 +1029,13 @@ class AssemblyAISTTService(WebsocketSTTService):
             if self._websocket.state is State.OPEN:
                 # Send any remaining audio
                 if len(self._audio_buffer) > 0:
-                    await self._websocket.send(bytes(self._audio_buffer))
+                    audio = bytes(self._audio_buffer)
+                    await self._websocket.send(audio)
+                    self._audio_ms_sent += (
+                        len(audio)
+                        * 1000
+                        / (self.sample_rate * (2 if self._encoding == "pcm_s16le" else 1))
+                    )
                     self._audio_buffer.clear()
 
                 # Send termination message and wait for acknowledgment
@@ -1056,6 +1077,8 @@ class AssemblyAISTTService(WebsocketSTTService):
                 ws_url,
                 additional_headers=headers,
             )
+            self._audio_ms_sent = 0.0
+            self._vad_speech_end_ms = None
             self._connected = True
             await self._call_event_handler("on_connected")
             logger.debug(f"{self} Connected to AssemblyAI WebSocket")
@@ -1213,6 +1236,10 @@ class AssemblyAISTTService(WebsocketSTTService):
             # --- Pipecat turn detection mode ---
             # No UserStarted/StoppedSpeakingFrame — VAD + smart turn analyzer handle this
             if is_final_turn:
+                self._clear_eager_end_of_turn()
+                self._vad_speech_end_ms = None
+                self._eager_transcript = ""
+                self._eager_prediction_count = 0
                 finalize_confirmed = bool(message.turn_is_formatted)
                 if finalize_confirmed:
                     self.confirm_finalize()
@@ -1232,6 +1259,7 @@ class AssemblyAISTTService(WebsocketSTTService):
                 await self._trace_transcription(transcript_text, True, language)
                 await self._call_event_handler("on_end_of_turn", transcript_text)
             else:
+                await self._maybe_push_eager_end_of_turn(transcript_text, language, message)
                 await self.push_frame(
                     InterimTranscriptionFrame(
                         transcript_text,
@@ -1241,11 +1269,16 @@ class AssemblyAISTTService(WebsocketSTTService):
                         message,
                     )
                 )
+
         else:
             # --- AssemblyAI turn detection mode ---
             # SpeechStarted always arrives before transcripts on U3 Pro models,
             # so UserStartedSpeakingFrame is guaranteed to be broadcast first.
             if is_final_turn:
+                self._clear_eager_end_of_turn()
+                self._vad_speech_end_ms = None
+                self._eager_transcript = ""
+                self._eager_prediction_count = 0
                 # AssemblyAI controls finalization, just mark as finalized
                 # Report usage before the transcription frame so tracing can
                 # attach it to the STT span the frame closes.
@@ -1268,6 +1301,7 @@ class AssemblyAISTTService(WebsocketSTTService):
                 self._user_speaking = False
                 await self._call_event_handler("on_end_of_turn", transcript_text)
             else:
+                await self._maybe_push_eager_end_of_turn(transcript_text, language, message)
                 await self.push_frame(
                     InterimTranscriptionFrame(
                         transcript_text,
@@ -1277,6 +1311,28 @@ class AssemblyAISTTService(WebsocketSTTService):
                         message,
                     )
                 )
+
+    async def _maybe_push_eager_end_of_turn(
+        self, transcript: str, language: Language | None, message: TurnMessage
+    ) -> None:
+        if self._vad_force_turn_endpoint or self._vad_speech_end_ms is None:
+            return
+        if self.eager_end_of_turn_pending and not NormalizedMatch().matches(
+            self._eager_transcript, transcript
+        ):
+            await self._cancel_eager_end_of_turn()
+            self._eager_transcript = ""
+        if self._eager_prediction_count >= 3 or not message.words:
+            return
+        if abs(self._vad_speech_end_ms - message.words[-1].end) > 100:
+            return
+        if self.eager_end_of_turn_pending:
+            return
+        await self._push_eager_end_of_turn(
+            transcript, user_id=self._user_id, language=language, result=message
+        )
+        self._eager_transcript = transcript
+        self._eager_prediction_count += 1
 
 
 # Default host for the Sync speech-to-text API.

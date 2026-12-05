@@ -11,7 +11,7 @@ collected throughout the pipeline, including timing, token usage, and
 processing statistics.
 """
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from pipecat.utils.deprecation import deprecated
 
@@ -36,6 +36,7 @@ class TTFBMetricsData(MetricsData):
     """
 
     value: float
+    speculation_saved_s: float | None = Field(default=None, exclude=True)
 
 
 class TTFAMetricsData(MetricsData):
