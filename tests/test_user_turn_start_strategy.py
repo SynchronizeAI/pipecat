@@ -312,7 +312,7 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(len(events["turns"]), 2)
 
-    async def test_filler_only_text_is_ignored_when_idle_if_enabled(self):
+    async def test_filler_only_text_is_filtered_without_delaying_idle_turn_start(self):
         for text in ("um", "uh", "음...", "어."):
             with self.subTest(text=text):
                 strategy = MinWordsUserTurnStartStrategy(min_words=2, ignore_filler_only=True)
@@ -321,7 +321,7 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
                     TranscriptionFrame(text=text, user_id="cat", timestamp="now")
                 )
 
-                self.assertEqual(events["turns"], [])
+                self.assertEqual(len(events["turns"]), 1)
                 self.assertEqual(events["resets"], 1)
                 self.assertEqual(strategy.last_decision["class"], "filler")
                 self.assertFalse(strategy.last_decision["bot_active"])

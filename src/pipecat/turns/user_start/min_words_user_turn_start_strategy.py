@@ -50,7 +50,8 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
                 earlier detection.
             ack_tokens: Words that do not count during bot speech.
             interrupt_tokens: Leading words that bypass the minimum threshold.
-            ignore_filler_only: Whether to discard filler-only text when idle.
+            ignore_filler_only: Whether to discard idle filler text without delaying turn
+                start.
             **kwargs: Additional keyword arguments.
         """
         super().__init__(**kwargs)
@@ -136,6 +137,8 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         if ack_only:
             await self.push_frame(UserBackchannelFrame(frame.text, frame.user_id, frame.timestamp))
         if ack_only or filler_only:
+            if filler_only and not self._bot_speaking and self._ignore_filler_only:
+                await self.report_user_turn_started()
             self._pending_transcript = False
             await self.trigger_reset_aggregation()
         elif not should_trigger:
