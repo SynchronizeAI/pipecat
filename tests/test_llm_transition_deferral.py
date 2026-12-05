@@ -1,6 +1,7 @@
 """Replay provider streams and playback/interruption ordering without network calls."""
 
 import json
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -16,6 +17,7 @@ from pipecat.frames.frames import (
     EndFrame,
     InterruptionFrame,
     LLMConfigureOutputFrame,
+    FunctionCallResultFrame,
     StopFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -23,6 +25,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSet
 from pipecat.services.anthropic.llm import AnthropicLLMService
 from pipecat.services.google.llm import GoogleLLMService
 from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.services.llm_service import LLMService
 from pipecat.utils.asyncio.task_manager import TaskManager
 
 
@@ -260,6 +263,81 @@ async def test_fresh_response_does_not_revive_an_interrupted_stream(service, old
     assert dispatched == (["save_booking"] if "save_booking" in old_names else []) + [
         "transfer_agent"
     ]
+
+
+@pytest.mark.asyncio
+async def test_invalid_json_call_returns_error_and_runs_valid_sibling(service):
+    if isinstance(service, GoogleLLMService):
+        pytest.skip("the malformed-JSON regression covers Anthropic and OpenAI")
+    if isinstance(service, AnthropicLLMService):
+
+        async def stream(api_call, params):
+            async def events():
+                for index, call_id, arguments in [(0, "bad", "{bad"), (1, "good", '{"x":1}')]:
+                    yield SimpleNamespace(
+                        type="content_block_start", index=index,
+                        content_block=SimpleNamespace(type="tool_use", id=call_id, name="search"),
+                    )
+                    yield SimpleNamespace(
+                        type="content_block_delta", index=index,
+                        delta=SimpleNamespace(partial_json=arguments),
+                    )
+                yield SimpleNamespace(
+                    type="message_delta", delta=SimpleNamespace(stop_reason="tool_use", stop_details=None),
+                    usage=None,
+                )
+
+            return events()
+
+        service._create_message_stream = stream
+    else:
+
+        class Stream:
+            def __aiter__(self):
+                async def chunks():
+                    for index, call_id, arguments in [(0, "bad", "{bad"), (1, "good", '{"x":1}')]:
+                        yield SimpleNamespace(
+                            usage=None, model=None,
+                            choices=[SimpleNamespace(delta=SimpleNamespace(
+                                content=None,
+                                tool_calls=[SimpleNamespace(
+                                    index=index, id=call_id,
+                                    function=SimpleNamespace(name="search", arguments=arguments),
+                                )],
+                            ))],
+                        )
+
+                return chunks()
+
+            async def close(self):
+                pass
+
+        service.get_chat_completions = AsyncMock(return_value=Stream())
+
+    invoked = []
+
+    async def handler(params):
+        invoked.append(params.tool_call_id)
+        await params.result_callback({"ok": True})
+
+    service.register_function("search", handler)
+    service.broadcast_frame = AsyncMock()
+    service.run_function_calls = LLMService.run_function_calls.__get__(service, LLMService)
+
+    await service._process_context(LLMContext())
+    await asyncio.gather(*list(service._function_call_tasks))
+
+    assert invoked == ["good"]
+    result_frames = [
+        call.args[0] for call in service.broadcast_frame.await_args_list
+        if call.args and call.args[0] is FunctionCallResultFrame
+    ]
+    assert len(result_frames) == 2
+    invalid = next(call.kwargs for call in service.broadcast_frame.await_args_list
+                   if call.args and call.args[0] is FunctionCallResultFrame
+                   and call.kwargs["tool_call_id"] == "bad")
+    assert invalid["properties"].is_error is True
+    assert "Invalid JSON arguments" in invalid["result"]["detail"]
 
 
 @pytest.mark.asyncio

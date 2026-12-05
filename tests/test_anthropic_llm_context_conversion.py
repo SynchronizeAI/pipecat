@@ -13,6 +13,8 @@ import httpx
 import pytest
 
 from pipecat.adapters.llm.base_llm_adapter import LLMContextConversionError
+from pipecat.adapters.llm.services.anthropic_adapter import AnthropicLLMAdapter
+from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMAdapter
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.anthropic.llm import AnthropicLLMService
 
@@ -42,6 +44,21 @@ def _api_status_error(error_cls, status_code: int):
     body = {"error": {"type": "invalid_request_error", "message": "bad document"}}
     response = httpx.Response(status_code, request=request, json=body)
     return error_cls("bad document", response=response, body=body)
+
+
+def test_anthropic_tool_result_carries_is_error():
+    result = AnthropicLLMAdapter()._from_standard_message(
+        {"role": "tool", "tool_call_id": "call-1", "content": '{"status":"error"}', "is_error": True}
+    )
+    assert result["content"][0]["is_error"] is True
+
+
+def test_openai_tool_result_keeps_body_without_provider_error_field():
+    message = {"role": "tool", "tool_call_id": "call-1", "content": '{"status":"error"}', "is_error": True}
+    result = OpenAILLMAdapter()._from_universal_context_messages(
+        [message], convert_developer_to_user=False
+    )
+    assert result == [{"role": "tool", "tool_call_id": "call-1", "content": '{"status":"error"}'}]
 
 
 @pytest.mark.asyncio

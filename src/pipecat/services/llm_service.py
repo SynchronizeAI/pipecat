@@ -302,6 +302,7 @@ class FunctionCallRunnerItem:
     run_llm: bool | None = None
     group_id: str | None = None
     settled: bool = False
+    error: str | None = None
 
 
 # `default=BaseLLMAdapter` (PEP 696) so that unparameterized subclasses
@@ -2043,7 +2044,8 @@ class LLMService(UserTurnCompletionLLMServiceMixin, AIService, Generic[TAdapter]
             fc for fc in function_calls if fc.function_name not in self._cancel_tool_names
         ]
         node_transition_calls = [
-            fc for fc in user_visible_calls if self._function_is_node_transition(fc.function_name)
+            fc for fc in user_visible_calls
+            if not fc.error and self._function_is_node_transition(fc.function_name)
         ]
         if node_transition_calls:
             context_aggregation_event = (
@@ -2092,6 +2094,7 @@ class LLMService(UserTurnCompletionLLMServiceMixin, AIService, Generic[TAdapter]
                     arguments=function_call.arguments,
                     context=function_call.context,
                     group_id=group_id,
+                    error=function_call.error,
                 )
             )
 
@@ -2275,6 +2278,17 @@ class LLMService(UserTurnCompletionLLMServiceMixin, AIService, Generic[TAdapter]
             timeout_task = self.create_task(timeout_handler())
 
         try:
+            if runner_item.error:
+                await function_call_result_callback(
+                    {
+                        "status": "invalid",
+                        "retryable": False,
+                        "error": "invalid_json_arguments",
+                        "detail": f"{runner_item.function_name}: {runner_item.error}",
+                    },
+                    properties=FunctionCallResultProperties(is_error=True),
+                )
+                return
             if isinstance(item.handler, DirectFunctionWrapper):
                 # Handler is a DirectFunctionWrapper
                 await item.handler.invoke(

@@ -256,6 +256,35 @@ async def test_tool_block_cut_off_by_max_tokens_is_not_called():
     assert function_calls == []
 
 
+@pytest.mark.asyncio
+async def test_invalid_tool_json_keeps_sibling_calls():
+    events = [
+        SimpleNamespace(
+            type="content_block_start",
+            index=0,
+            content_block=SimpleNamespace(type="tool_use", id="bad", name="search"),
+        ),
+        SimpleNamespace(
+            type="content_block_delta", index=0, delta=SimpleNamespace(partial_json="{bad")
+        ),
+        SimpleNamespace(
+            type="content_block_start",
+            index=1,
+            content_block=SimpleNamespace(type="tool_use", id="good", name="search"),
+        ),
+        SimpleNamespace(
+            type="content_block_delta", index=1, delta=SimpleNamespace(partial_json='{"q":"ok"}')
+        ),
+        _stop("tool_use"),
+    ]
+
+    _, calls = await _stream_tool_calls(events)
+
+    assert [call.tool_call_id for call in calls] == ["bad", "good"]
+    assert "Invalid JSON arguments" in calls[0].error
+    assert calls[1].arguments == {"q": "ok"}
+
+
 async def _run_inference(text, stop_reason, category=None):
     """Run a one-shot inference against a canned, complete message.
 
