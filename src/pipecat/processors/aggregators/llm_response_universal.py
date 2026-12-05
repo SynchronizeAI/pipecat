@@ -788,6 +788,9 @@ class LLMUserAggregator(LLMContextAggregator):
             self._disable_empty_user_turn_recovery()
 
         self._user_is_muted = False
+        self._function_call_ids: set[str] = set()
+        self._pending_function_call_transcripts: list[tuple[str, str, str]] = []
+        self._paired_assistant_aggregator: LLMAssistantAggregator | None = None
         self._user_turn_start_timestamp = ""
         # One-shot guard: whether the first realtime LLM service metadata frame
         # has been handled this session — see _handle_llm_service_metadata.
@@ -924,6 +927,8 @@ class LLMUserAggregator(LLMContextAggregator):
         """
         await super().process_frame(frame, direction)
 
+        self._track_function_call_frame(frame)
+
         if await self._maybe_mute_frame(frame):
             # A realtime service transcribes audio it has already heard, and
             # often delivers the transcript after its reply starts, when the
@@ -1018,6 +1023,17 @@ class LLMUserAggregator(LLMContextAggregator):
 
         await self._user_idle_controller.process_frame(frame)
 
+    def _track_function_call_frame(self, frame: Frame) -> None:
+        if isinstance(frame, FunctionCallsStartedFrame):
+            self._function_call_ids.update(
+                call.tool_call_id for call in frame.function_calls
+            )
+        elif isinstance(frame, FunctionCallCancelFrame):
+            self._function_call_ids.discard(frame.tool_call_id)
+        elif isinstance(frame, FunctionCallResultFrame):
+            if frame.properties is None or frame.properties.is_final:
+                self._function_call_ids.discard(frame.tool_call_id)
+
     async def reset(self):
         """Reset the aggregation state, with the turn's reading of how the user spoke."""
         await super().reset()
@@ -1053,6 +1069,16 @@ class LLMUserAggregator(LLMContextAggregator):
         perception = self._perception
         content = f"{format_perception(perception)} {aggregation}" if perception else aggregation
         await self.reset()
+
+        if self._function_call_ids:
+            self._pending_function_call_transcripts.append(
+                (content, aggregation, self._user_turn_start_timestamp)
+            )
+            if self._paired_assistant_aggregator is not None:
+                self._paired_assistant_aggregator._context_push_owed = True
+            return aggregation
+
+        await self._flush_pending_function_call_transcripts()
         self._context.add_message(cast(LLMContextMessage, {"role": self.role, "content": content}))
         await self.broadcast_frame(
             LLMContextUserTurnFrame,
@@ -1069,6 +1095,23 @@ class LLMUserAggregator(LLMContextAggregator):
         await self._call_event_handler("on_user_turn_message_added", message)
 
         return aggregation
+
+    async def _flush_pending_function_call_transcripts(self) -> None:
+        if not self._pending_function_call_transcripts:
+            return
+        pending = self._pending_function_call_transcripts
+        self._pending_function_call_transcripts = []
+        content = " ".join(item[0] for item in pending)
+        text = " ".join(item[1] for item in pending)
+        timestamp = pending[0][2]
+        self._context.add_message(cast(LLMContextMessage, {"role": self.role, "content": content}))
+        await self.broadcast_frame(
+            LLMContextUserTurnFrame, text=text, timestamp=timestamp
+        )
+        await self._call_event_handler(
+            "on_user_turn_message_added",
+            UserTurnMessageAddedMessage(content=text, timestamp=timestamp),
+        )
 
     async def _run_llm(self):
         self._user_turn_answer_voided = False
@@ -1552,7 +1595,7 @@ class LLMUserAggregator(LLMContextAggregator):
 
         interruptions_allowed = (
             self._params.should_interrupt is None or self._params.should_interrupt()
-        )
+        ) and not self._function_call_ids
 
         # Unless the bot is waiting for the user, it's thinking, speaking or
         # running a function call, and the interruption below cancels that.
@@ -1595,6 +1638,10 @@ class LLMUserAggregator(LLMContextAggregator):
             return
 
         if speculation:
+            if self._function_call_ids:
+                logger.debug(f"{self}: Holding speculative inference until function calls settle.")
+                await self._call_event_handler("on_user_turn_inference_triggered", strategy)
+                return
             logger.debug(
                 f"{self}: User turn inference triggered speculatively (strategy: {strategy})"
             )
@@ -2420,6 +2467,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
             # a burst can end with an intermediate result, or an
             # LLMMessagesAppendFrame with run_llm=False, that doesn't.
             logger.debug(f"{self}: More results or appends queued — deferring context frame push.")
+        elif self._function_calls_in_progress and self._user_spoke_during_function_calls:
+            logger.debug(f"{self}: Function calls remain in progress — deferring context frame push.")
         elif self._bot_speaking and not run_while_bot_speaks:
             # Defer the context frame push until the bot finishes speaking. If multiple
             # function call results arrive while the bot is speaking, they all accumulate
@@ -2430,6 +2479,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
             logger.debug(f"{self}: Bot is speaking — deferring context frame push.")
             self._push_context_on_bot_stopped_speaking = True
         else:
+            if self._paired_user_aggregator is not None:
+                await self._paired_user_aggregator._flush_pending_function_call_transcripts()
             logger.debug(f"{self}: Pushing context frame!")
             await self.push_context_frame(FrameDirection.UPSTREAM)
 
@@ -2495,7 +2546,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         group_id = function_call.group_id
         del self._function_calls_in_progress[frame.tool_call_id]
 
-        if not frame.run_llm or self._user_speaking:
+        if self._user_speaking or (not frame.run_llm and not self._context_push_owed):
             return
 
         # Hold off while siblings from the same LLM response are still running:
@@ -2967,6 +3018,7 @@ class LLMContextAggregatorPair:
             _realtime_service_mode=realtime_service_mode,
             _paired_user_aggregator=self._user,
         )
+        self._user._paired_assistant_aggregator = self._assistant
 
     def user(self) -> LLMUserAggregator:
         """Get the user context aggregator.
