@@ -47,6 +47,18 @@ class TestEagerEndOfTurnMixin(unittest.IsolatedAsyncioTestCase):
         assert isinstance(withdrawal, UserTurnResponseCancelFrame)
         assert not service.eager_end_of_turn_pending
 
+    async def test_a_new_prediction_withdraws_the_old_one(self):
+        service = Predictor()
+
+        await service._push_eager_end_of_turn("first guess", user_id="user")
+        await service._push_eager_end_of_turn("second guess", user_id="user")
+
+        assert isinstance(service.pushed[0], EagerTranscriptionFrame)
+        assert isinstance(service.pushed[1], UserTurnResponseCancelFrame)
+        assert isinstance(service.pushed[2], EagerTranscriptionFrame)
+        assert service.pushed[2].text == "second guess"
+        assert service.eager_end_of_turn_pending
+
     async def test_a_committed_turn_resolves_the_prediction_without_withdrawing_it(self):
         service = Predictor()
 
