@@ -4,7 +4,10 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-from pipecat.turns.user_start.barge_in_words import ACKNOWLEDGEMENT_TOKENS
+from pipecat.turns.user_start.barge_in_words import (
+    ACKNOWLEDGEMENT_TOKENS,
+    INTERRUPTION_TOKENS,
+)
 import asyncio
 import unittest
 import warnings
@@ -17,6 +20,7 @@ from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     Frame,
+    InterimTranscriptionFrame,
     LLMContextFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
@@ -606,6 +610,69 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stops, [None])
         self.assertFalse(controller.has_active_user_turn)
         await controller.cleanup()
+
+    async def test_idle_filler_interim_does_not_delay_external_turn_end(self):
+        """Filtering an interim filler keeps the external stop paired with its turn."""
+        for filler, words in (("uh", "uh hello"), ("음", "음 안녕하세요")):
+            with self.subTest(filler=filler):
+                end_delays = {}
+                for filtered in (False, True):
+                    start = MinWordsUserTurnStartStrategy(
+                        min_words=2,
+                        ack_tokens=ACKNOWLEDGEMENT_TOKENS if filtered else (),
+                        interrupt_tokens=INTERRUPTION_TOKENS if filtered else (),
+                        ignore_filler_only=filtered,
+                    )
+                    controller = UserTurnController(
+                        user_turn_strategies=UserTurnStrategies(
+                            start=[start],
+                            stop=[
+                                ExternalUserTurnStopStrategy(
+                                    timeout=TRANSCRIPTION_TIMEOUT,
+                                    wait_for_transcript=True,
+                                )
+                            ],
+                        )
+                    )
+                    await controller.setup(frame_processor_setup(self.task_manager))
+                    events = []
+                    stopped = asyncio.Event()
+                    stopped_at = []
+                    loop = asyncio.get_running_loop()
+
+                    @controller.event_handler("on_user_turn_started")
+                    async def on_started(_controller, _strategy, _params):
+                        events.append("started")
+
+                    @controller.event_handler("on_user_turn_stopped")
+                    async def on_stopped(_controller, _strategy, _params):
+                        events.append("stopped")
+                        stopped_at.append(loop.time())
+                        stopped.set()
+
+                    # Repeated Soniox-style partials precede an external stop
+                    # that is waiting for the finalized transcript.
+                    await controller.process_frame(ProposedUserStartedSpeakingFrame())
+                    await controller.process_frame(
+                        InterimTranscriptionFrame(text=filler, user_id="", timestamp="now")
+                    )
+                    self.assertEqual(events, ["started"])
+                    await controller.process_frame(
+                        InterimTranscriptionFrame(text=filler, user_id="", timestamp="now")
+                    )
+                    external_stop_at = loop.time()
+                    await controller.process_frame(ProposedUserStoppedSpeakingFrame())
+                    await controller.process_frame(
+                        TranscriptionFrame(text=words, user_id="", timestamp="now", finalized=True)
+                    )
+                    await asyncio.wait_for(stopped.wait(), timeout=TRANSCRIPTION_TIMEOUT * 2)
+                    self.assertEqual(events, ["started", "stopped"])
+                    end_delays[filtered] = stopped_at[0] - external_stop_at
+                    self.assertLess(end_delays[filtered], TRANSCRIPTION_TIMEOUT / 2)
+
+                    await controller.cleanup()
+
+                self.assertAlmostEqual(end_delays[False], end_delays[True], delta=0.02)
 
     async def test_late_short_transcript_start_stays_open_if_user_resumed(self):
         controller = UserTurnController(
