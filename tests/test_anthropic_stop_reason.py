@@ -6,6 +6,7 @@
 
 """Tests for stop_reason handling in AnthropicLLMService."""
 
+import json
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -21,6 +22,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.anthropic.llm import AnthropicLLMService
+from pipecat.services.llm_service import FunctionCallFromLLM
 
 
 def _usage():
@@ -90,6 +92,37 @@ async def _stream(*events):
     return frames, warnings
 
 
+async def _stream_tool_calls(events):
+    """Run a tool stream and return its emitted calls and text frames."""
+    service = AnthropicLLMService(
+        api_key="test-key", settings=AnthropicLLMService.Settings(model="claude-sonnet-5-5")
+    )
+    frames = []
+    function_calls = []
+
+    async def capture_frame(frame, direction=None):
+        frames.append(frame)
+
+    async def capture_function_calls(calls):
+        function_calls.extend(calls)
+
+    async def fake_stream(api_call, params):
+        async def generator():
+            for event in events:
+                yield event
+
+        return generator()
+
+    with (
+        patch.object(service, "push_frame", capture_frame),
+        patch.object(service, "run_function_calls", capture_function_calls),
+        patch.object(service, "_create_message_stream", fake_stream),
+    ):
+        await service._process_context(LLMContext())
+
+    return frames, function_calls
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stop_reason", ["end_turn", "tool_use", "stop_sequence"])
 async def test_normal_stop_logs_no_warning(stop_reason):
@@ -139,6 +172,88 @@ async def test_message_delta_without_stop_reason_logs_no_warning():
     _, warnings = await _stream(_text("Partial"), _stop(None))
 
     assert warnings == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_count", [1, 2, 3])
+async def test_stream_emits_each_tool_call_in_content_block_order(call_count):
+    """Every tool block of one response is emitted, in block order, with its own arguments."""
+    cities = ["Paris", "Tokyo", "London"][:call_count]
+    events = [
+        SimpleNamespace(
+            type="content_block_start", index=0, content_block=SimpleNamespace(type="text")
+        ),
+        SimpleNamespace(
+            type="content_block_delta", index=0, delta=SimpleNamespace(text="Checking.")
+        ),
+        SimpleNamespace(type="content_block_stop", index=0),
+    ]
+    for index, city in enumerate(cities, start=1):
+        arguments = json.dumps({"city": city, "ordinal": index})
+        events.extend(
+            [
+                SimpleNamespace(
+                    type="content_block_start",
+                    index=index,
+                    content_block=SimpleNamespace(
+                        type="tool_use", id=f"call-{index}", name="get_weather"
+                    ),
+                ),
+                SimpleNamespace(
+                    type="content_block_delta",
+                    index=index,
+                    delta=SimpleNamespace(partial_json=arguments[: len(arguments) // 2]),
+                ),
+                SimpleNamespace(
+                    type="content_block_delta",
+                    index=index,
+                    delta=SimpleNamespace(partial_json=arguments[len(arguments) // 2 :]),
+                ),
+                SimpleNamespace(type="content_block_stop", index=index),
+            ]
+        )
+    events.append(_stop("tool_use"))
+
+    frames, function_calls = await _stream_tool_calls(events)
+
+    assert [f.text for f in frames if isinstance(f, LLMTextFrame)] == ["Checking."]
+    assert all(isinstance(call, FunctionCallFromLLM) for call in function_calls)
+    assert [(call.tool_call_id, call.arguments) for call in function_calls] == [
+        (f"call-{index}", {"city": city, "ordinal": index})
+        for index, city in enumerate(cities, start=1)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tool_block_cut_off_by_max_tokens_is_not_called():
+    """A response cut off inside a tool block runs no calls, complete or not."""
+    events = [
+        SimpleNamespace(
+            type="content_block_start",
+            index=0,
+            content_block=SimpleNamespace(type="tool_use", id="call-1", name="get_weather"),
+        ),
+        SimpleNamespace(
+            type="content_block_delta",
+            index=0,
+            delta=SimpleNamespace(partial_json='{"city": "Paris"}'),
+        ),
+        SimpleNamespace(type="content_block_stop", index=0),
+        SimpleNamespace(
+            type="content_block_start",
+            index=1,
+            content_block=SimpleNamespace(type="tool_use", id="call-2", name="get_weather"),
+        ),
+        SimpleNamespace(
+            type="content_block_delta", index=1, delta=SimpleNamespace(partial_json='{"city": "To')
+        ),
+        SimpleNamespace(type="content_block_stop", index=1),
+        _stop("max_tokens"),
+    ]
+
+    _, function_calls = await _stream_tool_calls(events)
+
+    assert function_calls == []
 
 
 async def _run_inference(text, stop_reason, category=None):
