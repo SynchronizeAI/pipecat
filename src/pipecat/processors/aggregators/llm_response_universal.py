@@ -2522,7 +2522,12 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 async_tool_messages.build_final_result_message(frame.tool_call_id, result)
             )
         else:
-            self._update_function_call_result(frame.function_name, frame.tool_call_id, result)
+            self._update_function_call_result(
+                frame.function_name,
+                frame.tool_call_id,
+                result,
+                is_error=bool(frame.properties and frame.properties.is_error),
+            )
 
     async def _handle_function_call_cancel(self, frame: FunctionCallCancelFrame):
         logger.debug(
@@ -2854,7 +2859,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
             return True
         return not after_placeholder
 
-    def _update_function_call_result(self, function_name: str, tool_call_id: str, result: Any):
+    def _update_function_call_result(
+        self, function_name: str, tool_call_id: str, result: Any, *, is_error: bool = False
+    ):
         for message in self._context.get_messages():
             if (
                 not isinstance(message, LLMSpecificMessage)
@@ -2863,6 +2870,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 and message["tool_call_id"] == tool_call_id
             ):
                 message["content"] = result
+                if is_error:
+                    message["is_error"] = True
 
     def _context_updated_task_finished(self, task: asyncio.Task):
         self._context_updated_tasks.discard(task)

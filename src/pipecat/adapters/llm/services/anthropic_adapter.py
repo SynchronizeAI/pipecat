@@ -370,6 +370,7 @@ class AnthropicLLMAdapter(BaseLLMAdapter[AnthropicLLMInvocationParams]):
                             "type": "tool_result",
                             "tool_use_id": msg["tool_call_id"],
                             "content": msg["content"],
+                            **({"is_error": True} if msg.get("is_error") else {}),
                         },
                     ],
                 },

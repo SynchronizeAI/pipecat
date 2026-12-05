@@ -254,6 +254,7 @@ class OpenAILLMAdapter(BaseLLMAdapter[OpenAILLMInvocationParams]):
                 result.append(message.message)
             else:
                 msg = dict(openai_from_llm_standard_message(message))
+                msg.pop("is_error", None)
                 content = msg.get("content")
                 if isinstance(content, list):
                     new_content = []

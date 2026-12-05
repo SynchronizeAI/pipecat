@@ -688,13 +688,19 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
                 ):
                     for index, tool_use_block in tool_use_blocks.items():
                         json_accumulator = json_accumulators[index]
-                        args = json.loads(json_accumulator) if json_accumulator else {}
+                        call_error = None
+                        try:
+                            args = json.loads(json_accumulator) if json_accumulator else {}
+                        except json.JSONDecodeError as exc:
+                            args = {}
+                            call_error = f"Invalid JSON arguments: {exc.msg} at position {exc.pos}"
                         function_calls.append(
                             FunctionCallFromLLM(
                                 context=context,
                                 tool_call_id=tool_use_block.id,
                                 function_name=tool_use_block.name,
                                 arguments=args,
+                                error=call_error,
                             )
                         )
 

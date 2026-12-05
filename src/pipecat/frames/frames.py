@@ -1028,6 +1028,7 @@ class FunctionCallResultProperties:
     run_llm: bool | None = None
     on_context_updated: Callable[[], Awaitable[None]] | None = None
     is_final: bool = True
+    is_error: bool = False
 
 
 @dataclass
@@ -1753,6 +1754,7 @@ class FunctionCallFromLLM:
     tool_call_id: str
     arguments: Mapping[str, Any]
     context: Any
+    error: str | None = None
 
 
 @dataclass

@@ -682,15 +682,18 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
             ):
                 try:
                     arguments = json.loads(arguments)
-                except json.JSONDecodeError:
+                    call_error = None
+                except json.JSONDecodeError as exc:
                     logger.warning(f"{self}: Failed to parse function call arguments: {arguments}")
-                    continue
+                    arguments = {}
+                    call_error = f"Invalid JSON arguments: {exc.msg} at position {exc.pos}"
                 function_calls.append(
                     FunctionCallFromLLM(
                         context=context,
                         tool_call_id=tool_id,
                         function_name=function_name,
                         arguments=arguments,
+                        error=call_error,
                     )
                 )
 
