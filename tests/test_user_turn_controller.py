@@ -4,10 +4,6 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-from pipecat.turns.user_start.barge_in_words import (
-    ACKNOWLEDGEMENT_TOKENS,
-    INTERRUPTION_TOKENS,
-)
 import asyncio
 import unittest
 import warnings
@@ -47,6 +43,10 @@ from pipecat.turns.user_start import (
     UserTurnStartedParams,
     VADUserTurnStartStrategy,
     WakePhraseUserTurnStartStrategy,
+)
+from pipecat.turns.user_start.barge_in_words import (
+    ACKNOWLEDGEMENT_TOKENS,
+    INTERRUPTION_TOKENS,
 )
 from pipecat.turns.user_start.min_words_user_turn_start_strategy import (
     MinWordsUserTurnStartStrategy,
@@ -580,7 +580,9 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
     async def test_late_short_transcript_start_stops_without_another_provider_end(self):
         controller = UserTurnController(
             user_turn_strategies=UserTurnStrategies(
-                start=[MinWordsUserTurnStartStrategy(min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS)],
+                start=[
+                    MinWordsUserTurnStartStrategy(min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS)
+                ],
                 stop=[SpeechTimeoutUserTurnStopStrategy()],
             )
         )
@@ -641,11 +643,19 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
                     loop = asyncio.get_running_loop()
 
                     @controller.event_handler("on_user_turn_started")
-                    async def on_started(_controller, _strategy, _params):
+                    async def on_started(_controller, _strategy, _params, events=events):
                         events.append("started")
 
                     @controller.event_handler("on_user_turn_stopped")
-                    async def on_stopped(_controller, _strategy, _params):
+                    async def on_stopped(
+                        _controller,
+                        _strategy,
+                        _params,
+                        events=events,
+                        stopped_at=stopped_at,
+                        loop=loop,
+                        stopped=stopped,
+                    ):
                         events.append("stopped")
                         stopped_at.append(loop.time())
                         stopped.set()
@@ -674,10 +684,114 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
 
                 self.assertAlmostEqual(end_delays[False], end_delays[True], delta=0.02)
 
+    async def test_external_endpoint_resumption_keeps_both_transcripts_in_one_turn(self):
+        stop_strategy = ExternalUserTurnStopStrategy(timeout=10.0, vad_hold_timeout=1.0)
+        controller = UserTurnController(
+            user_turn_strategies=UserTurnStrategies(
+                start=[ExternalUserTurnStartStrategy()], stop=[stop_strategy]
+            )
+        )
+        await controller.setup(frame_processor_setup(self.task_manager))
+
+        starts = []
+        stops = []
+        inferred_text = []
+
+        @controller.event_handler("on_user_turn_started")
+        async def on_started(_controller, _strategy, params):
+            starts.append(params)
+
+        @controller.event_handler("on_user_turn_stopped")
+        async def on_stopped(_controller, _strategy, params):
+            stops.append(params)
+
+        @controller.event_handler("on_user_turn_inference_triggered")
+        async def on_inference(_controller, strategy, _speculation):
+            if strategy is stop_strategy:
+                inferred_text.append(stop_strategy._text)
+
+        # The initial endpoint arrives while local VAD still hears the caller.
+        # A second STT start resumes the same turn and cancels that held stop.
+        await controller.process_frame(VADUserStartedSpeakingFrame())
+        await controller.process_frame(ProposedUserStartedSpeakingFrame())
+        await controller.process_frame(
+            TranscriptionFrame(text="First sentence. ", user_id="", timestamp="now")
+        )
+        await controller.process_frame(ProposedUserStoppedSpeakingFrame())
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(stops, [])
+
+        await controller.process_frame(ProposedUserStartedSpeakingFrame())
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(stops, [])
+        self.assertIsNone(stop_strategy._vad_hold_task)
+
+        await controller.process_frame(
+            TranscriptionFrame(text="Second sentence.", user_id="", timestamp="now")
+        )
+        await controller.process_frame(ProposedUserStoppedSpeakingFrame())
+        self.assertEqual(stops, [])
+
+        await controller.process_frame(VADUserStoppedSpeakingFrame())
+
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(inferred_text, ["First sentence. Second sentence."])
+        await controller.cleanup()
+
+    async def test_number_endpoint_resumption_keeps_both_transcripts_in_one_turn(self):
+        stop_strategy = ExternalUserTurnStopStrategy(timeout=10.0, number_hold_timeout=0.03)
+        controller = UserTurnController(
+            user_turn_strategies=UserTurnStrategies(
+                start=[ExternalUserTurnStartStrategy()], stop=[stop_strategy]
+            )
+        )
+        await controller.setup(frame_processor_setup(self.task_manager))
+
+        starts = []
+        stops = []
+        inferred_text = []
+
+        @controller.event_handler("on_user_turn_started")
+        async def on_started(_controller, _strategy, params):
+            starts.append(params)
+
+        @controller.event_handler("on_user_turn_stopped")
+        async def on_stopped(_controller, _strategy, params):
+            stops.append(params)
+
+        @controller.event_handler("on_user_turn_inference_triggered")
+        async def on_inference(_controller, strategy, _speculation):
+            if strategy is stop_strategy:
+                inferred_text.append(stop_strategy._text)
+
+        await controller.process_frame(ProposedUserStartedSpeakingFrame())
+        await controller.process_frame(
+            TranscriptionFrame(text="다른 번호로 주세요. 010.", user_id="", timestamp="now")
+        )
+        await controller.process_frame(ProposedUserStoppedSpeakingFrame())
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(stops, [])
+
+        await controller.process_frame(ProposedUserStartedSpeakingFrame())
+        await controller.process_frame(
+            TranscriptionFrame(text=" 5555 0142", user_id="", timestamp="now")
+        )
+        await controller.process_frame(ProposedUserStoppedSpeakingFrame())
+        self.assertEqual(stops, [])
+
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(inferred_text, ["다른 번호로 주세요. 010. 5555 0142"])
+        await controller.cleanup()
+
     async def test_late_short_transcript_start_stays_open_if_user_resumed(self):
         controller = UserTurnController(
             user_turn_strategies=UserTurnStrategies(
-                start=[MinWordsUserTurnStartStrategy(min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS)],
+                start=[
+                    MinWordsUserTurnStartStrategy(min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS)
+                ],
                 stop=[SpeechTimeoutUserTurnStopStrategy()],
             )
         )
