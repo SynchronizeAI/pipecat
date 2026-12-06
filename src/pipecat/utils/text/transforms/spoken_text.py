@@ -118,7 +118,13 @@ class SpokenTextSanitizer:
                     break
                 value = text[2:end].strip()
                 # Keep a rendered display name, but never pronounce a variable path.
-                if self._VARIABLE.fullmatch(value) or any(c in value for c in "{}<>`"):
+                if self._VARIABLE.fullmatch(value):
+                    _, separator, filter_value = value.partition("|")
+                    fallback = re.fullmatch(
+                        r"\s*fallback\s*:\s*(.*?)\s*", filter_value, re.DOTALL
+                    )
+                    value = fallback.group(1) if separator and fallback else ""
+                elif any(c in value for c in "{}<>`"):
                     value = ""
                 self._pending = value + text[end + 2 :]
                 continue
