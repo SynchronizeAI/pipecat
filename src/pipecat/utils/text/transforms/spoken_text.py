@@ -120,9 +120,7 @@ class SpokenTextSanitizer:
                 # Keep a rendered display name, but never pronounce a variable path.
                 if self._VARIABLE.fullmatch(value):
                     _, separator, filter_value = value.partition("|")
-                    fallback = re.fullmatch(
-                        r"\s*fallback\s*:\s*(.*?)\s*", filter_value, re.DOTALL
-                    )
+                    fallback = re.fullmatch(r"\s*fallback\s*:\s*(.*?)\s*", filter_value, re.DOTALL)
                     value = fallback.group(1) if separator and fallback else ""
                 elif any(c in value for c in "{}<>`"):
                     value = ""

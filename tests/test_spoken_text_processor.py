@@ -229,9 +229,7 @@ async def test_sanitizing_independent_speech_keeps_routing_and_uninterruptibilit
 @pytest.mark.asyncio
 async def test_independent_speech_uses_template_fallback():
     text = "You're welcome. {{follow_up_name | fallback:our office}} will call."
-    down, _ = await run_test(
-        SpokenTextProcessor(), frames_to_send=[TTSSpeakFrame(text)]
-    )
+    down, _ = await run_test(SpokenTextProcessor(), frames_to_send=[TTSSpeakFrame(text)])
 
     rewritten = next(frame for frame in down if isinstance(frame, TTSSpeakFrame))
     assert rewritten.text == "You're welcome. our office will call."
