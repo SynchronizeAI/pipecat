@@ -10,6 +10,8 @@ import unittest
 from pipecat.frames.frames import (
     EagerTranscriptionFrame,
     FunctionCallFromLLM,
+    FunctionCallResultFrame,
+    FunctionCallsStartedFrame,
     LLMContextFrame,
     LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
@@ -122,6 +124,36 @@ class TestEagerUserTurnStrategies(unittest.IsolatedAsyncioTestCase):
             ("book a flight", True),
             ("book a flight", False),
         ]
+
+    async def test_function_call_settling_withdraws_held_speculation(self):
+        context = LLMContext()
+        function_call = FunctionCallFromLLM(
+            function_name="lookup", tool_call_id="call_1", arguments={}, context=None
+        )
+
+        down, _ = await run_test(
+            aggregator(context),
+            frames_to_send=[
+                FunctionCallsStartedFrame(function_calls=[function_call]),
+                ProposedUserStartedSpeakingFrame(),
+                SleepFrame(),
+                eager("check the weather"),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="lookup", tool_call_id="call_1", arguments={}, result={}
+                ),
+                SleepFrame(),
+                final("check the weather"),
+                SleepFrame(),
+                ProposedUserStoppedSpeakingFrame(),
+                SleepFrame(sleep=1.0),
+            ],
+        )
+
+        contexts = [f for f in down if isinstance(f, LLMContextFrame)]
+        assert len(contexts) == 1
+        assert not contexts[0].speculation
+        assert context.messages == [{"role": "user", "content": "check the weather"}]
 
     async def test_differing_transcript_withdraws_the_speculation(self):
         context = LLMContext()
