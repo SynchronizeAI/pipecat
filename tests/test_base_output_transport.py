@@ -31,6 +31,7 @@ from pipecat.frames.frames import (
     FunctionCallCancelFrame,
     FunctionCallInProgressFrame,
     FunctionCallResultFrame,
+    FunctionCallResultProperties,
     FunctionCallsStartedFrame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
@@ -1299,13 +1300,69 @@ class TestBaseOutputTransportFunctionCallResults(unittest.IsolatedAsyncioTestCas
             release.set()
             await transport.cancel(CancelFrame())
 
-    async def test_llm_full_response_end_behind_filler_blocks_bypass(self):
+    async def test_completed_lead_in_result_bypasses_queued_response_end(self):
         transport, release = await self._held_write_transport()
         try:
             sender, _ = await self._deliver_in_progress(transport)
             await transport.process_frame(self._filler_line(sender), FrameDirection.DOWNSTREAM)
+            await transport.process_frame(
+                TTSStartedFrame(append_to_context=True), FrameDirection.DOWNSTREAM
+            )
+            await transport.process_frame(
+                TTSTextFrame("Let me check.", text_type=TextType.SENTENCE),
+                FrameDirection.DOWNSTREAM,
+            )
             await transport.process_frame(LLMFullResponseEndFrame(), FrameDirection.DOWNSTREAM)
+            result = self._result()
+            await self._assert_result_bypasses(transport, result)
+            self.assertEqual(result.metadata["lead_in_parts"], [("Let me check.", False)])
+        finally:
+            release.set()
+            await transport.cancel(CancelFrame())
+
+    async def test_result_stays_queued_while_lead_in_is_still_generating(self):
+        transport, release = await self._held_write_transport()
+        try:
+            sender, _ = await self._deliver_in_progress(transport)
+            await transport.process_frame(self._filler_line(sender), FrameDirection.DOWNSTREAM)
+            await transport.process_frame(
+                TTSTextFrame("Let me check.", text_type=TextType.SENTENCE),
+                FrameDirection.DOWNSTREAM,
+            )
             await self._assert_result_queued(transport, self._result())
+        finally:
+            release.set()
+            await transport.cancel(CancelFrame())
+
+    async def test_a_later_response_is_not_taken_for_the_lead_in(self):
+        transport, release = await self._held_write_transport()
+        try:
+            sender, _ = await self._deliver_in_progress(transport)
+            await transport.process_frame(self._filler_line(sender), FrameDirection.DOWNSTREAM)
+            for frame in (
+                LLMFullResponseStartFrame(),
+                TTSStartedFrame(append_to_context=True),
+                TTSTextFrame("Two slots are open.", text_type=TextType.SENTENCE),
+                LLMFullResponseEndFrame(),
+            ):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await self._assert_result_queued(transport, self._result())
+        finally:
+            release.set()
+            await transport.cancel(CancelFrame())
+
+    async def test_nonfinal_result_stays_queued_after_lead_in_completes(self):
+        transport, release = await self._held_write_transport()
+        try:
+            sender, _ = await self._deliver_in_progress(transport)
+            await transport.process_frame(self._filler_line(sender), FrameDirection.DOWNSTREAM)
+            await transport.process_frame(
+                TTSStartedFrame(append_to_context=True), FrameDirection.DOWNSTREAM
+            )
+            await transport.process_frame(LLMFullResponseEndFrame(), FrameDirection.DOWNSTREAM)
+            result = self._result()
+            result.properties = FunctionCallResultProperties(is_final=False)
+            await self._assert_result_queued(transport, result)
         finally:
             release.set()
             await transport.cancel(CancelFrame())

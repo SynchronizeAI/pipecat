@@ -2051,6 +2051,100 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             expected_up_frames=[LLMContextFrame],
         )
 
+    async def test_completed_lead_in_result_runs_early_and_interruption_keeps_heard_text(self):
+        context = LLMContext()
+        context.set_otel_span_name("llm-booking")
+        aggregator = LLMAssistantAggregator(context)
+        pushed_contexts = []
+
+        class _ContextSnapshots(BaseObserver):
+            async def on_push_frame(self, data: FramePushed):
+                if (
+                    data.source == aggregator
+                    and data.direction == FrameDirection.UPSTREAM
+                    and isinstance(data.frame, LLMContextFrame)
+                ):
+                    pushed_contexts.append(data.frame.context)
+
+        result = FunctionCallResultFrame(
+            function_name="lookup", tool_call_id="1", arguments={}, result={"slots": 2}
+        )
+        result.metadata["lead_in_parts"] = [("check the details.", True)]
+        _, up = await run_test(
+            aggregator,
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="lookup",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=True,
+                ),
+                LLMFullResponseStartFrame(),
+                TTSStartedFrame(append_to_context=True),
+                BotStartedSpeakingFrame(),
+                TTSTextFrame("Let me", text_type=TextType.SENTENCE),
+                result,
+                InterruptionFrame(),
+            ],
+            expected_up_frames=[LLMContextFrame, LLMContextAssistantTurnFrame],
+            observers=[_ContextSnapshots()],
+        )
+        self.assertEqual(len(pushed_contexts), 1)
+        self.assertEqual(pushed_contexts[0].get_otel_span_name(), "llm-booking")
+        self.assertEqual(
+            [message.get("content") for message in pushed_contexts[0].messages],
+            ["Let me check the details.", None, '{"slots": 2}'],
+        )
+        self.assertEqual(
+            [
+                message["content"]
+                for message in context.messages
+                if message.get("role") == "assistant" and message.get("content")
+            ],
+            ["Let me"],
+        )
+        self.assertEqual(sum(isinstance(frame, LLMContextFrame) for frame in up), 1)
+
+    async def test_synchronous_result_stays_deferred_while_lead_in_is_generating(self):
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        push_order = []
+
+        class _PushOrder(BaseObserver):
+            async def on_push_frame(self, data: FramePushed):
+                if data.source != aggregator:
+                    return
+                if data.direction == FrameDirection.UPSTREAM and isinstance(
+                    data.frame, LLMContextFrame
+                ):
+                    push_order.append("context")
+                elif isinstance(data.frame, BotStoppedSpeakingFrame):
+                    push_order.append("bot_stopped")
+
+        frames = [
+            FunctionCallInProgressFrame(
+                function_name="lookup",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+            ),
+            LLMFullResponseStartFrame(),
+            TTSStartedFrame(append_to_context=True),
+            BotStartedSpeakingFrame(),
+            TTSTextFrame("Let me check.", text_type=TextType.SENTENCE),
+            FunctionCallResultFrame(
+                function_name="lookup", tool_call_id="1", arguments={}, result={"slots": 2}
+            ),
+            BotStoppedSpeakingFrame(),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames,
+            expected_up_frames=[LLMContextFrame, LLMContextAssistantTurnFrame],
+            observers=[_PushOrder()],
+        )
+        self.assertEqual(push_order, ["bot_stopped", "context"])
+
     async def test_two_synchronous_results_while_filler_plays_run_once(self):
         context = LLMContext()
         aggregator = LLMAssistantAggregator(context)

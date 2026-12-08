@@ -39,6 +39,7 @@ from pipecat.frames.frames import (
     FunctionCallResultFrame,
     FunctionCallsStartedFrame,
     InterruptionFrame,
+    LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     MixerControlFrame,
     OutputAudioRawFrame,
@@ -58,6 +59,7 @@ from pipecat.frames.frames import (
     TTSSpeakFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
+    TTSTextFrame,
     UserStartedSpeakingFrame,
     VolumeFrame,
     VolumeGainFrame,
@@ -765,6 +767,33 @@ class BaseOutputTransport(FrameProcessor):
                 not self._is_context_free_filler(frame) for frame in self._audio_queue.iter_frames()
             )
 
+        def _completed_lead_in_parts(self) -> list[tuple[str, bool]] | None:
+            if self._frame_in_hand is not None and not self._is_context_free_filler(
+                self._frame_in_hand
+            ):
+                return None
+
+            frames = list(self._audio_queue.iter_frames())
+            end_index = next(
+                (i for i, frame in enumerate(frames) if isinstance(frame, LLMFullResponseEndFrame)),
+                -1,
+            )
+            if end_index < 0:
+                return None
+
+            for index, frame in enumerate(frames):
+                in_lead_in = index == end_index or (
+                    index < end_index and isinstance(frame, (TTSStartedFrame, TTSTextFrame))
+                )
+                if not in_lead_in and not self._is_context_free_filler(frame):
+                    return None
+
+            return [
+                (frame.raw_text or frame.text, frame.includes_inter_frame_spaces)
+                for frame in frames[:end_index]
+                if isinstance(frame, TTSTextFrame) and frame.append_to_context and frame.text
+            ]
+
         def _forget_synchronous_calls_on_take(self, frame: Frame) -> None:
             """Drop delivered-call state once context-bound speech or a response is dequeued."""
             if isinstance(frame, TTSStartedFrame) and frame.append_to_context:
@@ -787,10 +816,20 @@ class BaseOutputTransport(FrameProcessor):
             Args:
                 frame: The function call result.
             """
+            delivered = frame.tool_call_id in self._delivered_synchronous_calls
+            blocked = self._audio_queue_blocks_synchronous_result_bypass()
+            lead_in_parts = None
             if (
-                frame.tool_call_id in self._delivered_synchronous_calls
-                and not self._audio_queue_blocks_synchronous_result_bypass()
+                delivered
+                and blocked
+                and (frame.properties is None or frame.properties.is_final)
+                and len(self._delivered_synchronous_calls) == 1
+                and not self._user_spoke_during_function_calls
             ):
+                lead_in_parts = self._completed_lead_in_parts()
+            if delivered and (not blocked or lead_in_parts is not None):
+                if lead_in_parts is not None:
+                    frame.metadata["lead_in_parts"] = lead_in_parts
                 self._delivered_synchronous_calls.discard(frame.tool_call_id)
                 await self._transport.push_frame(frame)
             else:

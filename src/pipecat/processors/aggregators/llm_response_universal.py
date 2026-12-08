@@ -2356,6 +2356,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         logger.debug(
             f"{self} FunctionCallResultFrame: [{frame.function_name}:{frame.tool_call_id}]"
         )
+        lead_in_parts = frame.metadata.pop("lead_in_parts", None)
         if frame.tool_call_id not in self._function_calls_in_progress:
             logger.warning(
                 f"FunctionCallResultFrame tool_call_id [{frame.tool_call_id}] is not running"
@@ -2427,11 +2428,18 @@ class LLMAssistantAggregator(LLMContextAggregator):
             and in_progress_frame.cancel_on_interruption
             and not self._function_calls_in_progress
             and not self._user_spoke_during_function_calls
-            and not self._assistant_turn_start_timestamp
+            and (not self._assistant_turn_start_timestamp or lead_in_parts is not None)
         )
 
         if self._context_push_owed and not self._user_speaking:
-            await self._maybe_push_context(run_while_bot_speaks=run_while_bot_speaks)
+            context = (
+                self._completed_lead_in_context(frame, lead_in_parts)
+                if lead_in_parts is not None
+                else None
+            )
+            await self._maybe_push_context(
+                run_while_bot_speaks=run_while_bot_speaks, context=context
+            )
 
         # Call the `on_context_updated` callback once the function call result
         # is added to the context. Also, run this in a separate task to make
@@ -2442,7 +2450,28 @@ class LLMAssistantAggregator(LLMContextAggregator):
             self._context_updated_tasks.add(task)
             task.add_done_callback(self._context_updated_task_finished)
 
-    async def _maybe_push_context(self, *, run_while_bot_speaks: bool = False) -> None:
+    def _completed_lead_in_context(
+        self, frame: FunctionCallResultFrame, pending_parts: list[tuple[str, bool]]
+    ) -> LLMContext | None:
+        text = concatenate_aggregated_text(
+            [*self._aggregation, *(TextPartForConcatenation(*part) for part in pending_parts)]
+        )
+        if not text:
+            return None
+
+        messages = list(self._context.messages)
+        for index, message in enumerate(messages):
+            calls = (message.get("tool_calls") or []) if isinstance(message, dict) else []
+            if any(call.get("id") == frame.tool_call_id for call in calls):
+                messages.insert(index, {"role": "assistant", "content": text})
+                break
+        context = LLMContext(messages, self._context.tools, self._context.tool_choice)
+        context.set_otel_span_name(self._context.get_otel_span_name())
+        return context
+
+    async def _maybe_push_context(
+        self, *, run_while_bot_speaks: bool = False, context: LLMContext | None = None
+    ) -> None:
         """Decide whether to push a context frame after a function call settles or a message is appended.
 
         Push an ``LLMContextFrame`` upstream (with care to avoid duplicate
@@ -2454,8 +2483,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
         is load-bearing for both modes.
 
         Args:
-            run_while_bot_speaks: Push even if the bot is speaking (see
-                ``_handle_function_call_result``).
+            run_while_bot_speaks: Push even if the bot is speaking, using ``context`` if
+                provided (see ``_handle_function_call_result``).
+            context: Inference-only context snapshot.
         """
         if self.has_queued_frame(FunctionCallResultFrame) or self.has_queued_frame(
             LLMMessagesAppendFrame
@@ -2482,7 +2512,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
             if self._paired_user_aggregator is not None:
                 await self._paired_user_aggregator._flush_pending_function_call_transcripts()
             logger.debug(f"{self}: Pushing context frame!")
-            await self.push_context_frame(FrameDirection.UPSTREAM)
+            if context is None:
+                await self.push_context_frame(FrameDirection.UPSTREAM)
+            else:
+                self._push_context_on_bot_stopped_speaking = self._context_push_owed = False
+                await self.push_frame(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
 
     async def _handle_function_call_intermediate_result(
         self, frame: FunctionCallResultFrame, in_progress_frame: FunctionCallInProgressFrame
