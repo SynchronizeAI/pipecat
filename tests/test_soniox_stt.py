@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import asyncio
 import json
 from unittest.mock import AsyncMock
 
@@ -194,12 +195,15 @@ async def test_receive_messages_sets_final_transcription_language(monkeypatch):
     assert traced_transcriptions == [("Ik zoek computer", True, Language.NL)]
 
 
-def _instrumented_service(monkeypatch, events, **kwargs):
+def _instrumented_service(monkeypatch, events, *, pushed_frames=None, **kwargs):
     """Create a service that records pushes, broadcasts, and interruptions in order."""
     service = SonioxSTTService(api_key="test-key", **kwargs)
+    service._task_manager = TaskManager()
 
     async def fake_push_frame(frame, direction=None):
         events.append(("push", type(frame)))
+        if pushed_frames is not None:
+            pushed_frames.append(frame)
 
     async def fake_broadcast_frame(frame_cls, **frame_kwargs):
         events.append(("broadcast", frame_cls))
@@ -315,6 +319,7 @@ async def test_soniox_endpoint_vad_stop_speculates_without_sending_finalize(monk
     service._last_non_final_transcription = [{"text": "여러분", "is_final": False}]
 
     await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await asyncio.sleep(0.21)
 
     eager = next(frame for frame in pushed if isinstance(frame, EagerTranscriptionFrame))
     assert eager.text == "안녕하세요 여러분"
@@ -343,6 +348,7 @@ async def test_soniox_does_not_speculate_when_partial_ends_in_a_number(monkeypat
     service._last_non_final_transcription = [{"text": "여덟.", "is_final": False}]
 
     await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await asyncio.sleep(0.21)
 
     assert not any(event == ("push", EagerTranscriptionFrame) for event in events)
     assert service._eager_prediction_count == 0
@@ -350,6 +356,7 @@ async def test_soniox_does_not_speculate_when_partial_ends_in_a_number(monkeypat
     service._final_transcription_buffer = [{"text": "Hello ", "is_final": True}]
     service._last_non_final_transcription = [{"text": "there", "is_final": False}]
     await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await asyncio.sleep(0.21)
     assert any(event == ("push", EagerTranscriptionFrame) for event in events)
 
 
@@ -364,6 +371,7 @@ async def test_soniox_cancels_eager_turn_on_changed_tokens_and_vad_start(monkeyp
     )
     service._final_transcription_buffer = [{"text": "안녕하세요", "is_final": True}]
     await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await asyncio.sleep(0.21)
     service._websocket = _FakeWebsocket(
         [
             json.dumps({"tokens": [{"text": "친구", "is_final": False}]}),
@@ -378,6 +386,7 @@ async def test_soniox_cancels_eager_turn_on_changed_tokens_and_vad_start(monkeyp
 
     service._final_transcription_buffer = [{"text": "안녕하세요", "is_final": True}]
     await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await asyncio.sleep(0.21)
     await service.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
     assert not service.eager_end_of_turn_pending
     assert len([event for event in events if event == ("push", UserTurnResponseCancelFrame)]) == 2
@@ -391,16 +400,121 @@ async def test_soniox_limits_each_uncommitted_turn_to_three_speculations(monkeyp
         events,
         vad_force_turn_endpoint=False,
         enable_eager_end_of_turn=True,
+        eager_end_of_turn_stability_timeout=0.01,
     )
 
+    service._last_non_final_transcription = [{"text": "가나다", "is_final": False}]
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
     for text in ("가나다", "라마바", "사아자", "차카타"):
-        service._final_transcription_buffer = [{"text": text, "is_final": True}]
-        await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+        if text != "가나다":
+            service._websocket = _FakeWebsocket(
+                [json.dumps({"tokens": [{"text": text, "is_final": False}]})]
+            )
+            await service._receive_messages()
+        await asyncio.sleep(0.02)
 
     assert len([event for event in events if event == ("push", EagerTranscriptionFrame)]) == 3
-    assert len([event for event in events if event == ("push", UserTurnResponseCancelFrame)]) == 2
+    assert len([event for event in events if event == ("push", UserTurnResponseCancelFrame)]) == 3
     assert service._eager_prediction_count == 3
-    assert service.eager_end_of_turn_pending
+    assert not service.eager_end_of_turn_pending
+
+
+@pytest.mark.asyncio
+async def test_soniox_eager_prediction_waits_for_refined_text_and_commits(monkeypatch):
+    frames = []
+    service = _instrumented_service(
+        monkeypatch,
+        [],
+        pushed_frames=frames,
+        vad_force_turn_endpoint=False,
+        enable_eager_end_of_turn=True,
+    )
+    service._last_non_final_transcription = [{"text": "안녕", "is_final": False}]
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    service._websocket = _FakeWebsocket(
+        [json.dumps({"tokens": [{"text": "안녕하세요", "is_final": False}]})]
+    )
+    await service._receive_messages()
+    assert not any(isinstance(frame, EagerTranscriptionFrame) for frame in frames)
+    await asyncio.sleep(0.21)
+
+    service._websocket = _FakeWebsocket(
+        [
+            json.dumps(
+                {
+                    "tokens": [
+                        {"text": "안녕하세요", "is_final": True},
+                        {"text": END_TOKEN, "is_final": True},
+                    ]
+                }
+            )
+        ]
+    )
+    await service._receive_messages()
+
+    eager = [frame for frame in frames if isinstance(frame, EagerTranscriptionFrame)]
+    assert [frame.text for frame in eager] == ["안녕하세요"]
+    assert not any(isinstance(frame, UserTurnResponseCancelFrame) for frame in frames)
+
+
+@pytest.mark.asyncio
+async def test_soniox_eager_prediction_restarts_until_text_is_stable(monkeypatch):
+    frames = []
+    service = _instrumented_service(
+        monkeypatch,
+        [],
+        pushed_frames=frames,
+        vad_force_turn_endpoint=False,
+        enable_eager_end_of_turn=True,
+    )
+    service._last_non_final_transcription = [{"text": "가", "is_final": False}]
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    for text in ("가나", "가나다"):
+        service._websocket = _FakeWebsocket(
+            [json.dumps({"tokens": [{"text": text, "is_final": False}]})]
+        )
+        await service._receive_messages()
+        if text == "가나":
+            await asyncio.sleep(0.12)
+    await asyncio.sleep(0.12)
+    assert not any(isinstance(frame, EagerTranscriptionFrame) for frame in frames)
+    await asyncio.sleep(0.11)
+    assert [frame.text for frame in frames if isinstance(frame, EagerTranscriptionFrame)] == [
+        "가나다"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_soniox_stability_timer_skips_trailing_numbers_and_cancels_on_vad_start(monkeypatch):
+    frames = []
+    service = _instrumented_service(
+        monkeypatch,
+        [],
+        pushed_frames=frames,
+        vad_force_turn_endpoint=False,
+        enable_eager_end_of_turn=True,
+    )
+    service._last_non_final_transcription = [{"text": "123", "is_final": False}]
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await asyncio.sleep(0.21)
+    assert not any(isinstance(frame, EagerTranscriptionFrame) for frame in frames)
+
+    service._last_non_final_transcription = [{"text": "안녕", "is_final": False}]
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await service.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await asyncio.sleep(0.21)
+    assert not any(isinstance(frame, EagerTranscriptionFrame) for frame in frames)
+    assert service._eager_stability_task is None
+
+
+@pytest.mark.asyncio
+async def test_soniox_disabled_eager_end_of_turn_does_not_start_timer():
+    service = SonioxSTTService(api_key="test-key", vad_force_turn_endpoint=False)
+    service._last_non_final_transcription = [{"text": "안녕하세요", "is_final": False}]
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await asyncio.sleep(0.21)
+    assert service._eager_stability_task is None
+    assert not service.eager_end_of_turn_pending
 
 
 def test_soniox_eager_match_ignores_korean_whitespace():
