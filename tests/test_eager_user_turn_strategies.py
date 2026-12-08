@@ -62,6 +62,25 @@ def final(text: str) -> TranscriptionFrame:
 
 
 class TestEagerUserTurnStrategies(unittest.IsolatedAsyncioTestCase):
+    async def test_number_hold_timeout_reaches_stop_strategy_and_holds_number_turn(self):
+        self.assertEqual(EagerUserTurnStrategies().stop[0]._number_hold_timeout, 0.0)
+        strategy = EagerUserTurnStrategies(number_hold_timeout=0.1).stop[0]
+        stops = []
+
+        async def record_stop(**kwargs):
+            stops.append(kwargs)
+
+        strategy.report_user_turn_stopped = record_stop
+        await strategy.setup(frame_processor_setup(TaskManager()))
+        await strategy.handle_user_turn_started()
+        await strategy.process_frame(final("Call me at 5551234"))
+        await strategy.process_frame(ProposedUserStoppedSpeakingFrame())
+        await asyncio.sleep(0.02)
+        self.assertEqual(stops, [])
+        await asyncio.sleep(0.11)
+        self.assertEqual(len(stops), 1)
+        await strategy.cleanup()
+
     async def test_eager_end_of_turn_runs_inference_without_touching_the_context(self):
         context = LLMContext()
         context.set_messages([{"role": "system", "content": "Be brief."}])

@@ -375,6 +375,7 @@ class EagerUserTurnStrategies(ExternalUserTurnStrategies):
             transcript. Guards against a service that stops sending turn signals
             mid-speculation, which would otherwise leave the response held and
             the bot silent.
+        number_hold_timeout: Maximum stop hold after transcript text ending in a number.
         enable_interruptions: Whether to broadcast an interruption when a
             proposal starts a turn. Services route their ``should_interrupt``
             setting here.
@@ -389,6 +390,7 @@ class EagerUserTurnStrategies(ExternalUserTurnStrategies):
 
     match_policy: EagerMatchPolicy | None = None
     speculation_timeout: float = 5.0
+    number_hold_timeout: float = 0.0
 
     def __post_init__(self):
         super().__post_init__()
@@ -396,6 +398,7 @@ class EagerUserTurnStrategies(ExternalUserTurnStrategies):
             EagerUserTurnStopStrategy(
                 match_policy=self.match_policy,
                 speculation_timeout=self.speculation_timeout,
+                number_hold_timeout=self.number_hold_timeout,
             )
         ]
 
