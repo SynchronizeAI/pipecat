@@ -239,7 +239,31 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
             INTERRUPTION_TOKENS,
         )
 
-        for text in ("stop", "wait", "hold on", "sorry", "잠깐", "잠깐만요", "아니 잠깐"):
+        for text in (
+            "stop",
+            "wait",
+            "hold on",
+            "sorry",
+            "잠깐",
+            "잠깐만요",
+            "아니 잠깐",
+            "no",
+            "hang on",
+            "hold up",
+            "one second",
+            "just a second",
+            "excuse me",
+            "pause",
+            "잠깐만",
+            "잠깐요",
+            "잠시만",
+            "잠시만요",
+            "그만",
+            "그만요",
+            "아니요",
+            "아뇨",
+            "저기요",
+        ):
             with self.subTest(text=text):
                 strategy = MinWordsUserTurnStartStrategy(
                     min_words=3,
@@ -281,13 +305,13 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(events["turns"]), 1)
         self.assertEqual(strategy.last_decision["words"], 2)
 
-    async def test_lone_yes_no_and_korean_confirmations_keep_count_rule(self):
+    async def test_lone_yes_and_korean_confirmations_keep_count_rule(self):
         from pipecat.turns.user_start.barge_in_words import (
             ACKNOWLEDGEMENT_TOKENS,
             INTERRUPTION_TOKENS,
         )
 
-        for text in ("yes", "no", "네", "예", "아니요"):
+        for text in ("yes", "네", "예"):
             with self.subTest(text=text):
                 strategy = MinWordsUserTurnStartStrategy(
                     min_words=2,
