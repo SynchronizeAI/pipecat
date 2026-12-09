@@ -9,7 +9,12 @@
 ACKNOWLEDGEMENT_TOKENS = frozenset(
     "uh-huh|mm-hmm|mhm|mm|yeah|yeah yeah|okay|okay okay|right|got it|i see|네네|아 네|예예|아 예|응|응응|아하|음|어".split("|")
 )
-INTERRUPTION_TOKENS = frozenset("stop|wait|hold on|sorry|잠깐|잠깐만요|아니 잠깐".split("|"))
+INTERRUPTION_TOKENS = frozenset(
+    "stop|wait|hold on|sorry|잠깐|잠깐만요|아니 잠깐|"
+    "no|hang on|hold up|one second|just a second|"
+    "excuse me|pause|잠깐만|잠깐요|잠시만|잠시만요|"
+    "그만|그만요|아니요|아뇨|저기요".split("|")
+)
 FILLER_TOKENS = frozenset({"um", "uh", "음", "어"})
 
 
