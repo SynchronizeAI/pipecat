@@ -1023,11 +1023,20 @@ class LLMUserAggregator(LLMContextAggregator):
 
         await self._user_idle_controller.process_frame(frame)
 
+        if (
+            isinstance(frame, FunctionCallInProgressFrame)
+            and not frame.cancel_on_interruption
+            and not self._function_call_ids
+            and self._pending_function_call_transcripts
+        ):
+            await self._flush_pending_function_call_transcripts()
+            await self._run_llm()
+
     def _track_function_call_frame(self, frame: Frame) -> None:
         if isinstance(frame, FunctionCallsStartedFrame):
-            self._function_call_ids.update(
-                call.tool_call_id for call in frame.function_calls
-            )
+            self._function_call_ids.update(call.tool_call_id for call in frame.function_calls)
+        elif isinstance(frame, FunctionCallInProgressFrame) and not frame.cancel_on_interruption:
+            self._function_call_ids.discard(frame.tool_call_id)
         elif isinstance(frame, FunctionCallCancelFrame):
             self._function_call_ids.discard(frame.tool_call_id)
         elif isinstance(frame, FunctionCallResultFrame):
@@ -1105,9 +1114,7 @@ class LLMUserAggregator(LLMContextAggregator):
         text = " ".join(item[1] for item in pending)
         timestamp = pending[0][2]
         self._context.add_message(cast(LLMContextMessage, {"role": self.role, "content": content}))
-        await self.broadcast_frame(
-            LLMContextUserTurnFrame, text=text, timestamp=timestamp
-        )
+        await self.broadcast_frame(LLMContextUserTurnFrame, text=text, timestamp=timestamp)
         await self._call_event_handler(
             "on_user_turn_message_added",
             UserTurnMessageAddedMessage(content=text, timestamp=timestamp),
@@ -2468,8 +2475,13 @@ class LLMAssistantAggregator(LLMContextAggregator):
             # a burst can end with an intermediate result, or an
             # LLMMessagesAppendFrame with run_llm=False, that doesn't.
             logger.debug(f"{self}: More results or appends queued — deferring context frame push.")
-        elif self._function_calls_in_progress and self._user_spoke_during_function_calls:
-            logger.debug(f"{self}: Function calls remain in progress — deferring context frame push.")
+        elif (
+            self.has_synchronous_function_calls_in_progress
+            and self._user_spoke_during_function_calls
+        ):
+            logger.debug(
+                f"{self}: Function calls remain in progress — deferring context frame push."
+            )
         elif self._bot_speaking and not run_while_bot_speaks:
             # Defer the context frame push until the bot finishes speaking. If multiple
             # function call results arrive while the bot is speaking, they all accumulate
