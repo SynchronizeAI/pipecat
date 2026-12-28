@@ -2415,6 +2415,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
                     run_llm = not any(
                         f is not None
                         and f.group_id == group_id
+                        # A background call may run for as long as the session,
+                        # so its siblings are not held back for it.
+                        and f.cancel_on_interruption
                         # We are now able to receive "updates", so the current
                         # frame can still be in the in progress list, and we need to
                         # ignore it.

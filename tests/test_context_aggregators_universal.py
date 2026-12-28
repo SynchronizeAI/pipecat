@@ -2316,6 +2316,32 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             expected_up_frames=[LLMContextFrame],
         )
 
+    async def test_a_background_sibling_does_not_hold_back_inference(self):
+        """A finished call is answered while its background sibling still runs."""
+        aggregator = LLMAssistantAggregator(LLMContext())
+        calls = [("1", True), ("2", False)]
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                *(
+                    FunctionCallInProgressFrame(
+                        function_name="lookup",
+                        tool_call_id=tool_call_id,
+                        arguments={},
+                        cancel_on_interruption=cancel,
+                        group_id="g",
+                    )
+                    for tool_call_id, cancel in calls
+                ),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="lookup", tool_call_id="1", arguments={}, result={"a": 1}
+                ),
+                SleepFrame(),
+            ],
+            expected_up_frames=[LLMContextFrame],
+        )
+
     async def test_parallel_siblings_announced_together_run_once_after_both_finish(self):
         """Two calls started together defer inference until both results are in."""
         context = LLMContext()
