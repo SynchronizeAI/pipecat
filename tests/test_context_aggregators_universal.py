@@ -2316,6 +2316,32 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             expected_up_frames=[LLMContextFrame],
         )
 
+    async def test_a_background_sibling_does_not_hold_back_inference(self):
+        """A finished call is answered while its background sibling still runs."""
+        aggregator = LLMAssistantAggregator(LLMContext())
+        calls = [("1", True), ("2", False)]
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                *(
+                    FunctionCallInProgressFrame(
+                        function_name="lookup",
+                        tool_call_id=tool_call_id,
+                        arguments={},
+                        cancel_on_interruption=cancel,
+                        group_id="g",
+                    )
+                    for tool_call_id, cancel in calls
+                ),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="lookup", tool_call_id="1", arguments={}, result={"a": 1}
+                ),
+                SleepFrame(),
+            ],
+            expected_up_frames=[LLMContextFrame],
+        )
+
     async def test_parallel_siblings_announced_together_run_once_after_both_finish(self):
         """Two calls started together defer inference until both results are in."""
         context = LLMContext()
@@ -3033,6 +3059,59 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             expected_up_frames=[LLMContextFrame],
         )
         assert not aggregator.has_function_calls_in_progress
+
+    async def test_an_open_background_call_does_not_delay_a_synchronous_call(self):
+        """Its result runs inference over the filler, and its cancellation at once."""
+        background = FunctionCallInProgressFrame(
+            function_name="ask", tool_call_id="1", arguments={}, cancel_on_interruption=False
+        )
+        sync = FunctionCallInProgressFrame(
+            function_name="lookup",
+            tool_call_id="2",
+            arguments={},
+            cancel_on_interruption=True,
+            group_id="g",
+        )
+        for before_settling, settle in (
+            (
+                [BotStartedSpeakingFrame(), SleepFrame()],
+                FunctionCallResultFrame(
+                    function_name="lookup", tool_call_id="2", arguments={}, result={"a": 1}
+                ),
+            ),
+            (
+                [],
+                FunctionCallCancelFrame(function_name="lookup", tool_call_id="2", run_llm=True),
+            ),
+        ):
+            background.group_id = "g"
+            await run_test(
+                LLMAssistantAggregator(LLMContext()),
+                frames_to_send=[
+                    background,
+                    SleepFrame(),
+                    # The caller speaks while only the background call is open.
+                    UserStartedSpeakingFrame(),
+                    UserStoppedSpeakingFrame(),
+                    SleepFrame(),
+                    FunctionCallsStartedFrame(
+                        function_calls=[
+                            FunctionCallFromLLM(
+                                function_name="lookup",
+                                tool_call_id="2",
+                                arguments={},
+                                context=None,
+                            )
+                        ]
+                    ),
+                    sync,
+                    SleepFrame(),
+                    *before_settling,
+                    settle,
+                    SleepFrame(),
+                ],
+                expected_up_frames=[LLMContextFrame],
+            )
 
     async def test_function_call_on_context_updated(self):
         context_updated = False
