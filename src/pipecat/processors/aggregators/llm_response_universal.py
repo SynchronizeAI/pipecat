@@ -1845,9 +1845,9 @@ class LLMUserAggregator(LLMContextAggregator):
             logger.debug(f"{self}: Empty user turn left unanswered (too many in a row)")
             return False
 
-        # A pending function call result runs the LLM itself, and a muted user
-        # shouldn't be prompted to speak.
-        if self._user_is_muted or self._user_idle_controller.function_calls_in_progress:
+        # A pending synchronous call's result runs the LLM itself, and a muted
+        # user shouldn't be prompted to speak.
+        if self._user_is_muted or self._function_call_ids:
             return False
 
         logger.debug(
@@ -2319,7 +2319,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
     async def _handle_function_calls_started(self, frame: FunctionCallsStartedFrame):
         function_names = [f"{f.function_name}:{f.tool_call_id}" for f in frame.function_calls]
         logger.debug(f"{self} FunctionCallsStartedFrame: {function_names}")
-        if not self._function_calls_in_progress:
+        if not self.has_synchronous_function_calls_in_progress:
             self._user_spoke_during_function_calls = False
         for function_call in frame.function_calls:
             self._function_calls_in_progress[function_call.tool_call_id] = None
@@ -2436,7 +2436,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         run_while_bot_speaks = (
             is_final
             and in_progress_frame.cancel_on_interruption
-            and not self._function_calls_in_progress
+            and not self.has_synchronous_function_calls_in_progress
             and not self._user_spoke_during_function_calls
             and not self._assistant_turn_start_timestamp
         )
@@ -2574,7 +2574,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # whichever of them settles last runs inference, with this cancellation
         # already in the context.
         if group_id and any(
-            f is not None and f.group_id == group_id
+            f is not None and f.group_id == group_id and f.cancel_on_interruption
             for f in self._function_calls_in_progress.values()
         ):
             return

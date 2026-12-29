@@ -11,6 +11,7 @@ from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     Frame,
     FunctionCallFromLLM,
+    FunctionCallInProgressFrame,
     FunctionCallsStartedFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
@@ -240,6 +241,31 @@ class TestEmptyUserTurn(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(_developer_messages(context), [])
         self.assertEqual(inferences, 1)
+
+    async def test_background_call_in_progress_is_recovered(self):
+        # A background call owes no run yet, so the turn is answered.
+        context, inferences = await self._run(
+            [
+                *_bot_speaking(),
+                FunctionCallsStartedFrame(
+                    function_calls=[
+                        FunctionCallFromLLM(
+                            function_name="ask", tool_call_id="1", arguments={}, context=None
+                        )
+                    ]
+                ),
+                FunctionCallInProgressFrame(
+                    function_name="ask",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                ),
+                SleepFrame(),
+                *_empty_turn(),
+            ],
+            empty_user_turn=self._config(),
+        )
+        self.assertEqual(_developer_messages(context)[-1], INTERRUPTED_PROMPT)
 
     async def test_without_pair(self):
         context = LLMContext()
