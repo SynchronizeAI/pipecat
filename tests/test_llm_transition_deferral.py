@@ -482,3 +482,34 @@ async def test_playback_can_finish_before_the_transition_is_parsed(service, more
     service.run_function_calls.reset_mock()
     await respond(service, ["transfer_agent"])
     service.run_function_calls.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["interruption", "interrupted_stop", None])
+async def test_a_transition_that_survives_interruption_is_never_held_or_dropped(service, first):
+    service.register_function(
+        "refuse", AsyncMock(), is_node_transition=True, survives_interruption=True
+    )
+
+    async def interrupt():
+        if first == "interruption":
+            await service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        elif first:
+            await service.process_frame(
+                BotStoppedSpeakingFrame(interrupted=True), FrameDirection.UPSTREAM
+            )
+
+    await respond(service, ["refuse"], during_stream=interrupt)
+
+    service.run_function_calls.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_interruption_cancels_only_the_calls_that_do_not_survive_it(service):
+    service._cancel_function_call = AsyncMock()
+    service.register_function("refuse", AsyncMock(), survives_interruption=True)
+
+    await service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+    cancelled = {call.args[0] for call in service._cancel_function_call.await_args_list}
+    assert cancelled == {"end_call", "transfer_agent", "save_booking"}

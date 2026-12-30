@@ -261,6 +261,9 @@ class FunctionCallRegistryItem:
             transition, such as changing nodes, ending the call, or transferring
             it. This is registry metadata and does not alter how the function is
             executed.
+        survives_interruption: Whether a barge-in leaves the call standing: a
+            lone transition is not held for playback, and the call is neither
+            dropped nor cancelled.
     """
 
     function_name: str | None
@@ -270,6 +273,7 @@ class FunctionCallRegistryItem:
     cancellable_by_llm: bool = False
     auto_registered: bool = False
     is_node_transition: bool = False
+    survives_interruption: bool = False
 
 
 @dataclass
@@ -1145,7 +1149,7 @@ class LLMService(UserTurnCompletionLLMServiceMixin, AIService, Generic[TAdapter]
 
     async def _handle_interruptions(self, _: InterruptionFrame):
         for function_name, entry in self._functions.items():
-            if entry.cancel_on_interruption:
+            if entry.cancel_on_interruption and not entry.survives_interruption:
                 await self._cancel_function_call(function_name)
 
     async def _handle_user_turn_response_cancel(self, frame: UserTurnResponseCancelFrame):
@@ -1289,6 +1293,7 @@ class LLMService(UserTurnCompletionLLMServiceMixin, AIService, Generic[TAdapter]
         timeout_secs: float | None = None,
         is_node_transition: bool = False,
         cancellable_by_llm: bool | None = None,
+        survives_interruption: bool = False,
     ):
         """Register a function handler for LLM function calls.
 
@@ -1324,6 +1329,10 @@ class LLMService(UserTurnCompletionLLMServiceMixin, AIService, Generic[TAdapter]
             is_node_transition: Whether this function performs a workflow-control
                 transition, such as changing nodes, ending the call, or transferring
                 it. Defaults to ``False``.
+            survives_interruption: Whether a decision the model has made stands
+                when the user speaks over the response: the call runs as soon as
+                it is made and an interruption neither drops nor cancels it.
+                Defaults to ``False``.
             cancellable_by_llm: Whether the LLM may cancel this call while it runs,
                 through the ``cancel_<name>`` tool advertised alongside it. Pair it with
                 ``cancel_on_interruption=False``; a synchronous call holds the LLM
@@ -1356,6 +1365,7 @@ class LLMService(UserTurnCompletionLLMServiceMixin, AIService, Generic[TAdapter]
                 function_name, timeout_secs, handler, "_pipecat_timeout_secs", default=None
             ),
             is_node_transition=is_node_transition,
+            survives_interruption=survives_interruption,
             cancellable_by_llm=self._resolve_cancellable_by_llm(
                 function_name, cancellable_by_llm, handler, resolved_cancel_on_interruption
             ),
@@ -1908,6 +1918,11 @@ class LLMService(UserTurnCompletionLLMServiceMixin, AIService, Generic[TAdapter]
             item = self._functions.get(None)
         return item is not None and not item.cancel_on_interruption
 
+    def _function_waits_on_the_user(self, function_name: str) -> bool:
+        """Whether the call is a transition the user can still talk out of."""
+        item = self._functions.get(function_name) or self._functions.get(None)
+        return self._function_is_node_transition(function_name) and not item.survives_interruption
+
     def _function_is_node_transition(self, function_name: str) -> bool:
         """Whether the named function is a registered workflow-control transition."""
         item = self._functions.get(function_name)
@@ -1976,7 +1991,7 @@ class LLMService(UserTurnCompletionLLMServiceMixin, AIService, Generic[TAdapter]
             ordinary_calls = []
             reason = "stale_response" if stale_response else "interrupted"
             for call in function_calls:
-                if self._function_is_node_transition(call.function_name):
+                if self._function_waits_on_the_user(call.function_name):
                     logger.info(
                         f"{self}: dropping transition {call.function_name} "
                         f"[{call.tool_call_id}]: {reason}"
@@ -1989,7 +2004,7 @@ class LLMService(UserTurnCompletionLLMServiceMixin, AIService, Generic[TAdapter]
             and not self._skip_tts
             and not self._tool_response_playback_stopped
             and len(function_calls) == 1
-            and self._function_is_node_transition(function_calls[0].function_name)
+            and self._function_waits_on_the_user(function_calls[0].function_name)
         ):
             self._pending_node_transition_function_calls = function_calls
             logger.debug(f"{self}: Deferring transition until after TTS")
