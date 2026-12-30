@@ -4477,6 +4477,18 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             assistant._require_paired_user_aggregator()
 
+    async def test_words_held_for_a_quiet_tool_result_are_asked_when_the_turn_ends(self):
+        context = LLMContext()
+        pair = LLMContextAggregatorPair(context)
+        user, assistant = pair.user(), pair.assistant()
+        user._pending_function_call_transcripts = [("네", "네", "now")]
+        assistant._user_speaking = True
+
+        _, up = await run_test(assistant, frames_to_send=[UserStoppedSpeakingFrame()])
+
+        self.assertIn(LLMContextFrame, [type(frame) for frame in up])
+        self.assertEqual(context.get_messages(), [{"role": "user", "content": "네"}])
+
 
 if __name__ == "__main__":
     unittest.main()

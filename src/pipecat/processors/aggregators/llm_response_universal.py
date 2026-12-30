@@ -2141,6 +2141,12 @@ class LLMAssistantAggregator(LLMContextAggregator):
         elif isinstance(frame, UserStoppedSpeakingFrame):
             self._user_speaking = False
             await self.push_frame(frame, direction)
+            # Words that landed while a tool call was settling are held for a
+            # push; a turn that outlasts the call's quiet result has none left.
+            user = self._paired_user_aggregator
+            held = user and user._pending_function_call_transcripts
+            if held and not self._function_calls_in_progress:
+                await self._maybe_push_context()
         elif isinstance(frame, BotStartedSpeakingFrame):
             self._bot_speaking = True
             await self.push_frame(frame, direction)
