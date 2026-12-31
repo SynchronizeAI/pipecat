@@ -1646,7 +1646,7 @@ class LLMUserAggregator(LLMContextAggregator):
 
         if speculation:
             if self._function_call_ids:
-                logger.debug(f"{self}: Holding speculative inference until function calls settle.")
+                logger.info(f"{self}: early request dropped: a tool is still running")
                 await strategy.cancel_user_turn_speculation()
                 await self._call_event_handler("on_user_turn_inference_triggered", strategy)
                 return

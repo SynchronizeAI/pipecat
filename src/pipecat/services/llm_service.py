@@ -2051,7 +2051,7 @@ class LLMService(UserTurnCompletionLLMServiceMixin, AIService, Generic[TAdapter]
             # the inference that follows the committed transcript runs the call.
             # A turn confirmed before the call was reached leaves nothing
             # pending, and the call runs as an ordinary one.
-            logger.debug(f"{self}: speculative inference wants a tool call, cancelling it")
+            logger.info(f"{self}: early request dropped: tool call")
             await self.broadcast_frame(UserTurnResponseCancelFrame)
             return
 
