@@ -4,7 +4,6 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-from pipecat.turns.user_start.barge_in_words import ACKNOWLEDGEMENT_TOKENS
 import asyncio
 import unittest
 import warnings
@@ -29,6 +28,7 @@ from pipecat.turns.user_start import (
     TranscriptionUserTurnStartStrategy,
     VADUserTurnStartStrategy,
 )
+from pipecat.turns.user_start.barge_in_words import ACKNOWLEDGEMENT_TOKENS, INTERRUPTION_TOKENS
 from pipecat.utils.asyncio.task_manager import TaskManager, TaskManagerParams
 from tests.frame_processor_helpers import frame_processor_setup
 
@@ -336,18 +336,21 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(len(events["turns"]), 2)
 
-    async def test_filler_only_text_is_filtered_without_delaying_idle_turn_start(self):
+    async def test_filler_said_into_silence_is_a_turn_and_keeps_its_words(self):
         for text in ("um", "uh", "음...", "어."):
             with self.subTest(text=text):
-                strategy = MinWordsUserTurnStartStrategy(min_words=2, ignore_filler_only=True)
+                strategy = MinWordsUserTurnStartStrategy(
+                    min_words=2,
+                    ack_tokens=ACKNOWLEDGEMENT_TOKENS,
+                    interrupt_tokens=INTERRUPTION_TOKENS,
+                )
                 events = await self._listen(strategy)
                 await strategy.process_frame(
                     TranscriptionFrame(text=text, user_id="cat", timestamp="now")
                 )
 
                 self.assertEqual(len(events["turns"]), 1)
-                self.assertEqual(events["resets"], 1)
-                self.assertEqual(strategy.last_decision["class"], "filler")
+                self.assertEqual(events["resets"], 0)
                 self.assertFalse(strategy.last_decision["bot_active"])
 
     async def test_filler_only_text_is_ignored_while_bot_speaks(self):
@@ -355,9 +358,7 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
         events = await self._listen(strategy)
 
         await strategy.process_frame(BotStartedSpeakingFrame())
-        await strategy.process_frame(
-            TranscriptionFrame(text="um", user_id="cat", timestamp="now")
-        )
+        await strategy.process_frame(TranscriptionFrame(text="um", user_id="cat", timestamp="now"))
 
         self.assertEqual(events["turns"], [])
         self.assertEqual(events["resets"], 1)
