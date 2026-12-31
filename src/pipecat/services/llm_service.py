@@ -1921,7 +1921,9 @@ class LLMService(UserTurnCompletionLLMServiceMixin, AIService, Generic[TAdapter]
     def _function_waits_on_the_user(self, function_name: str) -> bool:
         """Whether the call is a transition the user can still talk out of."""
         item = self._functions.get(function_name) or self._functions.get(None)
-        return self._function_is_node_transition(function_name) and not item.survives_interruption
+        return self._function_is_node_transition(function_name) and not (
+            item and item.survives_interruption
+        )
 
     def _function_is_node_transition(self, function_name: str) -> bool:
         """Whether the named function is a registered workflow-control transition."""
