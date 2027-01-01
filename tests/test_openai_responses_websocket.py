@@ -664,7 +664,7 @@ class TestReceiveResponseEventsEmpty:
         service.stop_ttfb_metrics = AsyncMock()
         service.start_llm_usage_metrics = AsyncMock()
         service.run_function_calls = AsyncMock()
-        service.push_error = AsyncMock()
+        service.push_error_frame = AsyncMock()
         service._websocket = _ws_events(*events)
 
         with patch("pipecat.services.openai.responses.llm.logger") as mock_logger:
@@ -687,8 +687,8 @@ class TestReceiveResponseEventsEmpty:
             incremental=True,
         )
 
-        service.push_error.assert_awaited_once()
-        assert "resp_1" in service.push_error.call_args.kwargs["error_msg"]
+        service.push_error_frame.assert_awaited_once()
+        assert "resp_1" in service.push_error_frame.call_args.args[0].error
         warning = mock_logger.warning.call_args.args[0]
         assert "['reasoning']" in warning
         assert "incremental: True" in warning
@@ -707,7 +707,7 @@ class TestReceiveResponseEventsEmpty:
             ),
         )
 
-        service.push_error.assert_awaited_once()
+        service.push_error_frame.assert_awaited_once()
         warning = mock_logger.warning.call_args.args[0]
         assert "['message[refusal]']" in warning
         assert "incremental: False" in warning
@@ -719,7 +719,7 @@ class TestReceiveResponseEventsEmpty:
             self._completed([]),
         )
 
-        service.push_error.assert_awaited_once()
+        service.push_error_frame.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_text_response_pushes_no_error(self):
@@ -728,7 +728,7 @@ class TestReceiveResponseEventsEmpty:
             self._completed([]),
         )
 
-        service.push_error.assert_not_awaited()
+        service.push_error_frame.assert_not_awaited()
         mock_logger.warning.assert_not_called()
 
     @pytest.mark.asyncio
@@ -746,7 +746,7 @@ class TestReceiveResponseEventsEmpty:
             self._completed([call]),
         )
 
-        service.push_error.assert_not_awaited()
+        service.push_error_frame.assert_not_awaited()
         service.run_function_calls.assert_awaited_once()
 
 
@@ -895,11 +895,11 @@ class TestResponseLanes:
             _completed("lane-0", "resp_1", "Hello"),
         )
         service._draining_lanes = {"lane-1"}
-        service.push_error = AsyncMock()
+        service.push_error_frame = AsyncMock()
 
         await _run_inference(service, [{"role": "user", "content": "hi"}])
 
-        service.push_error.assert_not_called()
+        service.push_error_frame.assert_not_called()
         assert not service._draining_lanes
 
     @pytest.mark.asyncio
@@ -942,7 +942,7 @@ class TestConnectionLifecycle:
         service = _make_service()
         service._store_previous_response_state("resp_1", [{"role": "user", "content": "hi"}], [])
         service.stop_all_metrics = AsyncMock()
-        service.push_error = AsyncMock()
+        service.push_error_frame = AsyncMock()
 
         # Mock connect to set a websocket
         mock_ws = AsyncMock()
