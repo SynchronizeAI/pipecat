@@ -550,9 +550,8 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
 
     async def send_dtmf(self, buttons: list[KeypadEntry], seconds: float) -> bool:
         """Send keys, and say whether the other end confirmed they went out."""
-        serializer = self._params.serializer
         keys = OutputDTMFUrgentFrame(buttons=buttons)
-        return await self._write_frame(keys) and await serializer.played(self._write_frame, seconds)
+        return await self._params.serializer.press(self._write_frame, keys, seconds)
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the WebSocket with timing simulation.

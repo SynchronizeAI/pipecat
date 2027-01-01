@@ -14,6 +14,7 @@ hang-up request authenticates with the matching Basic Auth pair, while
 account_sid stays in the URL.
 """
 
+import asyncio
 import json
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -202,22 +203,32 @@ async def test_keys_count_as_sent_only_once_the_other_end_echoes_the_mark():
     serializer = TwilioFrameSerializer(
         stream_sid="MZ1", params=TwilioFrameSerializer.InputParams(auto_hang_up=False)
     )
-    marks = []
+    keys = OutputDTMFUrgentFrame(buttons=[KeypadEntry("1")])
+    sent = []
 
-    async def echoed(frame):
-        marks.append(frame.message["mark"]["name"])
-        # Keys not yet played must not be cleared away.
-        assert await serializer.serialize(InterruptionFrame()) is None
-        await serializer.deserialize(json.dumps({"event": "mark", "mark": {"name": marks[0]}}))
-        return True
+    def line(echoes=True, takes=True):
+        async def send(frame):
+            sent.append(frame)
+            # The other side talks over us right after the keys, and again
+            # before the mark is back: a clear now would drop the keys, and
+            # Twilio would still echo the mark.
+            assert await serializer.serialize(InterruptionFrame()) is None
+            if frame is not keys and echoes:
+                name = frame.message["mark"]["name"]
+                await serializer.deserialize(json.dumps({"event": "mark", "mark": {"name": name}}))
+            return takes
 
-    async def silent(frame):
-        return True
+        return send
 
-    async def closed(frame):
-        return False
+    assert await serializer.press(line(), keys, 1)
+    assert sent[0] is keys and sent[1].message["event"] == "mark"
+    assert not await serializer.press(line(echoes=False), keys, 0.01)
+    assert not await serializer.press(line(takes=False), keys, 1)
 
-    assert await serializer.played(echoed, 1)
-    assert not await serializer.played(silent, 0.01)
-    assert not await serializer.played(closed, 1)
+    waiting = asyncio.create_task(serializer.press(line(echoes=False), keys, 30))
+    await asyncio.sleep(0.01)
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    # Nothing is awaited any more, so speech is cleared again.
     assert await serializer.serialize(InterruptionFrame())

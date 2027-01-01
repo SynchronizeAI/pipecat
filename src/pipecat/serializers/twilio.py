@@ -210,13 +210,16 @@ class TwilioFrameSerializer(FrameSerializer):
     # Twilio plays the keys itself, so they are not sent as tones in the audio.
     sends_dtmf = True
 
-    async def played(self, send, seconds: float) -> bool:
-        """Whether the other end echoes a mark sent now, so what preceded it went out."""
+    async def press(self, send, keys: Frame, seconds: float) -> bool:
+        """Send the keys and a mark: true once the mark is echoed, so the keys went out."""
         name = uuid.uuid4().hex
         echo = self._marks[name] = asyncio.get_running_loop().create_future()
         mark = {"event": "mark", "streamSid": self._stream_sid, "mark": {"name": name}}
         try:
-            if not await send(OutputTransportMessageUrgentFrame(message=mark)):
+            # Registered first: a clear between the keys and their mark would drop them.
+            if not (
+                await send(keys) and await send(OutputTransportMessageUrgentFrame(message=mark))
+            ):
                 return False
             await asyncio.wait_for(echo, seconds)
             return True

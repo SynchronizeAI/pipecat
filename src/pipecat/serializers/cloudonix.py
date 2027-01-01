@@ -18,6 +18,9 @@ class CloudonixFrameSerializer(TwilioFrameSerializer):
     Twilio's audio handling and frame processing capabilities.
     """
 
+    # Not known to take Twilio's dtmf message or to echo marks.
+    sends_dtmf = False
+
     def __init__(
         self,
         call_id: str,
