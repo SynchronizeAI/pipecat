@@ -7,6 +7,7 @@
 import asyncio
 import contextlib
 import io
+import json
 import time
 import unittest
 from unittest.mock import AsyncMock, PropertyMock
@@ -14,8 +15,19 @@ from unittest.mock import AsyncMock, PropertyMock
 from loguru import logger
 from starlette.websockets import WebSocketState
 
-from pipecat.frames.frames import Frame, OutputAudioRawFrame
+from pipecat.audio.dtmf.types import KeypadEntry
+from pipecat.frames.frames import (
+    Frame,
+    InterruptionFrame,
+    OutputAudioRawFrame,
+    TextFrame,
+    TTSAudioRawFrame,
+)
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.serializers.base_serializer import FrameSerializer
+from pipecat.serializers.twilio import TwilioFrameSerializer
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketCallbacks,
     FastAPIWebsocketClient,
@@ -422,6 +434,61 @@ class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(written)
         output._write_audio_sleep.assert_not_awaited()
+
+
+class TestKeysWhileTheOtherSideTalks(unittest.IsolatedAsyncioTestCase):
+    """A clear stops our own sound: with none on the line, keys and mark are left alone."""
+
+    async def _press(self, *before):
+        """Press a key after `before`, and have the other side talk before the mark is back."""
+        serializer = TwilioFrameSerializer(
+            stream_sid="MZ1", params=TwilioFrameSerializer.InputParams(auto_hang_up=False)
+        )
+        sent, confirmed = [], []
+
+        async def line(text):
+            message = json.loads(text)
+            sent.append(message["event"])
+            if message["event"] == "mark":
+                await output.queue_frame(InterruptionFrame())
+                asyncio.get_running_loop().call_later(
+                    0.1, lambda: asyncio.create_task(serializer.deserialize(text))
+                )
+
+        mock_ws = AsyncMock()
+        type(mock_ws).client_state = PropertyMock(return_value=WebSocketState.CONNECTED)
+        type(mock_ws).application_state = PropertyMock(return_value=WebSocketState.CONNECTED)
+        mock_ws.send_text.side_effect = line
+        params = FastAPIWebsocketParams(audio_out_enabled=True, serializer=serializer)
+        output = FastAPIWebsocketTransport(mock_ws, params).output()
+
+        class _Presses(FrameProcessor):
+            async def process_frame(self, frame, direction):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, TextFrame):
+                    confirmed.append(await output.send_dtmf([KeypadEntry("1")], 2))
+                    return
+                await self.push_frame(frame, direction)
+
+        await run_test(
+            Pipeline([_Presses(), output]),
+            frames_to_send=[*before, TextFrame("press"), SleepFrame(0.3)],
+        )
+        return sent, confirmed
+
+    async def test_no_clear_is_sent_while_we_are_silent(self):
+        sent, confirmed = await self._press()
+
+        self.assertNotIn("clear", sent)
+        self.assertEqual((sent.count("dtmf"), confirmed), (1, [True]))
+
+    async def test_our_words_still_playing_are_cleared_and_the_press_is_unconfirmed(self):
+        words = TTSAudioRawFrame(audio=bytes(32000), sample_rate=8000, num_channels=1)
+
+        sent, confirmed = await self._press(words, SleepFrame(0.2))
+
+        self.assertIn("clear", sent)
+        self.assertEqual((sent.count("dtmf"), confirmed), (1, [False]))
 
 
 if __name__ == "__main__":

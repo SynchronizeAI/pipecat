@@ -14,10 +14,19 @@ hang-up request authenticates with the matching Basic Auth pair, while
 account_sid stays in the URL.
 """
 
+import asyncio
 import json
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
+from pipecat.audio.dtmf.types import KeypadEntry
+from pipecat.frames.frames import (
+    InterruptionFrame,
+    OutputDTMFFrame,
+    OutputDTMFUrgentFrame,
+)
 from pipecat.serializers.twilio import TwilioFrameSerializer
 from tests.frame_processor_helpers import frame_processor_setup
 
@@ -173,3 +182,54 @@ class TestHangUpBasicAuth(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frame_type", [OutputDTMFFrame, OutputDTMFUrgentFrame])
+async def test_keys_go_to_twilio_as_its_dtmf_message(frame_type):
+    serializer = TwilioFrameSerializer(
+        stream_sid="MZ1", params=TwilioFrameSerializer.InputParams(auto_hang_up=False)
+    )
+    buttons = [KeypadEntry(key) for key in "1#*"]
+
+    sent = json.loads(await serializer.serialize(frame_type(buttons=buttons)))
+
+    assert sent == {"event": "dtmf", "streamSid": "MZ1", "dtmf": {"digits": "1#*"}}
+    assert serializer.sends_dtmf
+
+
+@pytest.mark.asyncio
+async def test_keys_count_as_sent_only_once_the_other_end_echoes_the_mark():
+    serializer = TwilioFrameSerializer(
+        stream_sid="MZ1", params=TwilioFrameSerializer.InputParams(auto_hang_up=False)
+    )
+    keys = OutputDTMFUrgentFrame(buttons=[KeypadEntry("1")])
+    sent = []
+
+    def line(echoes=True, takes=True, talks_over=False):
+        async def send(frame):
+            sent.append(frame)
+            if frame is not keys:
+                if talks_over:
+                    # The caller is heard at once; Twilio still echoes the mark.
+                    assert await serializer.serialize(InterruptionFrame())
+                if echoes:
+                    name = frame.message["mark"]["name"]
+                    echo = json.dumps({"event": "mark", "mark": {"name": name}})
+                    await serializer.deserialize(echo)
+            return takes
+
+        return send
+
+    assert await serializer.press(line(), keys, 1)
+    assert sent[0] is keys and sent[1].message["event"] == "mark"
+    assert not await serializer.press(line(talks_over=True), keys, 1)
+    assert not await serializer.press(line(echoes=False), keys, 0.01)
+    assert not await serializer.press(line(takes=False), keys, 1)
+
+    waiting = asyncio.create_task(serializer.press(line(echoes=False), keys, 30))
+    await asyncio.sleep(0.01)
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    assert await serializer.serialize(InterruptionFrame())

@@ -15,8 +15,12 @@ from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     Frame,
     InterimTranscriptionFrame,
+    ProposedUserStartedSpeakingFrame,
+    ProposedUserStoppedSpeakingFrame,
     TranscriptionFrame,
     UserBackchannelFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.turns.user_start.barge_in_words import _classify_text
 from pipecat.turns.user_start.base_user_turn_start_strategy import BaseUserTurnStartStrategy
@@ -56,6 +60,9 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         self._use_interim = use_interim
         self._bot_speaking = False
         self._pending_transcript = False
+        self._user_speaking = False
+        # Whether the turn last reported is words that did not stop the bot.
+        self.over_bot = False
         self._ack_tokens, self._interrupt_tokens = (
             frozenset(ack_tokens),
             frozenset(interrupt_tokens),
@@ -80,7 +87,11 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         Args:
             frame: The frame to be analyzed.
         """
-        if isinstance(frame, BotStartedSpeakingFrame):
+        if isinstance(frame, (VADUserStartedSpeakingFrame, ProposedUserStartedSpeakingFrame)):
+            self._user_speaking = True
+        elif isinstance(frame, (VADUserStoppedSpeakingFrame, ProposedUserStoppedSpeakingFrame)):
+            self._user_speaking = False
+        elif isinstance(frame, BotStartedSpeakingFrame):
             await self._handle_bot_started_speaking(frame)
         elif isinstance(frame, BotStoppedSpeakingFrame):
             await self._handle_bot_stopped_speaking(frame)
@@ -109,9 +120,9 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         """
         self._bot_speaking = False
         if self._pending_transcript:
-            await self.report_user_turn_started(
-                enable_interruptions=False, user_speech_ended=True
-            )
+            # Someone still speaking adds words the bot did not talk over.
+            self.over_bot = not self._user_speaking
+            await self.report_user_turn_started(enable_interruptions=False, user_speech_ended=True)
 
     async def _handle_transcription(self, frame: TranscriptionFrame | InterimTranscriptionFrame):
         """Handle a transcription frame and check word count.
@@ -119,7 +130,7 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         Args:
             frame: The transcription frame to be processed.
         """
-        self.last_decision, ack_only, filler_only, should_trigger = _classify_text(
+        self.last_decision, ack_only, should_trigger = _classify_text(
             frame.text,
             self._bot_speaking,
             self._min_words,
@@ -131,15 +142,11 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
 
         if ack_only:
             await self.push_frame(UserBackchannelFrame(frame.text, frame.user_id, frame.timestamp))
-        if ack_only or filler_only:
+        # The words and the count only decide whether the bot stops. What was
+        # said is kept, and becomes a turn once the bot has finished.
+        if should_trigger:
             self._pending_transcript = False
-            await self.trigger_reset_aggregation()
-        elif not should_trigger:
-            if self._bot_speaking and self._ack_tokens and self.last_decision["words"]:
-                if isinstance(frame, TranscriptionFrame):
-                    self._pending_transcript = True
-            else:
-                await self.trigger_reset_aggregation()
-        else:
-            self._pending_transcript = False
+            self.over_bot = False
             await self.report_user_turn_started()
+        elif self._bot_speaking and isinstance(frame, TranscriptionFrame) and frame.text.strip():
+            self._pending_transcript = True

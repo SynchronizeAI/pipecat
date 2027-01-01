@@ -740,6 +740,8 @@ class LLMUserAggregator(LLMContextAggregator):
         self._register_event_handler("on_user_turn_idle")
         self._register_event_handler("on_user_turn_inference_triggered")
         self._register_event_handler("on_user_turn_message_added")
+        self._register_event_handler("on_words_over_bot", sync=True)  # before they are written
+        self._turn_over_bot = False
         self._register_event_handler("on_user_mute_started")
         self._register_event_handler("on_user_mute_stopped")
         self._register_event_handler("on_user_backchannel")
@@ -1088,6 +1090,8 @@ class LLMUserAggregator(LLMContextAggregator):
             return aggregation
 
         await self._flush_pending_function_call_transcripts()
+        if self._turn_over_bot:
+            await self._call_event_handler("on_words_over_bot")
         self._context.add_message(cast(LLMContextMessage, {"role": self.role, "content": content}))
         await self.broadcast_frame(
             LLMContextUserTurnFrame,
@@ -1095,7 +1099,13 @@ class LLMUserAggregator(LLMContextAggregator):
             timestamp=self._user_turn_start_timestamp,
             perception=perception,
         )
-        if run_llm:
+        assistant = self._paired_assistant_aggregator
+        if run_llm and self._turn_over_bot and assistant:
+            # The assistant half asks, once, for whatever is owed by then. This
+            # turn is over, whichever of its frames are still on their way there.
+            assistant._user_speaking = False
+            await assistant._maybe_push_context()
+        elif run_llm:
             await self._run_llm()
 
         message = UserTurnMessageAddedMessage(
@@ -1599,6 +1609,7 @@ class LLMUserAggregator(LLMContextAggregator):
         self._user_turn_start_timestamp = time_now_iso8601()
         self._full_user_turn_aggregation = None
         self._user_turn_answer_voided = False
+        self._turn_over_bot = getattr(strategy, "over_bot", False)
 
         interruptions_allowed = (
             self._params.should_interrupt is None or self._params.should_interrupt()
@@ -1957,12 +1968,6 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._user_speaking: bool = False
         self._bot_speaking: bool = False
 
-        # When a function call result arrives while the bot is speaking, we defer the LLM
-        # re-invocation until the bot stops speaking. This flag is set to True in that case
-        # so that `BotStoppedSpeakingFrame` knows to push a context frame. Multiple results
-        # arriving in the same speaking window are bundled into a single deferred push.
-        self._push_context_on_bot_stopped_speaking: bool = False
-
         # A function call result asked to run inference and the push hasn't happened yet:
         # it was held for results still queued, or for a user who is speaking. Whichever
         # result is handled once the way is clear makes the push, whatever its own
@@ -2050,8 +2055,6 @@ class LLMAssistantAggregator(LLMContextAggregator):
         """Reset the aggregation state."""
         await super().reset()
         await self._reset_thought_aggregation()  # Just to be safe
-        self._push_context_on_bot_stopped_speaking = False
-        self._context_push_owed = False
 
     async def _reset_thought_aggregation(self):
         """Reset the thought aggregation state."""
@@ -2153,9 +2156,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._bot_speaking = False
             await self.push_frame(frame, direction)
-            if self._push_context_on_bot_stopped_speaking and not self._user_speaking:
-                logger.debug(f"{self}: Bot stopped speaking — pushing deferred context frame!")
-                await self.push_context_frame(FrameDirection.UPSTREAM)
+            if self._context_push_owed:
+                await self._maybe_push_context()
         elif isinstance(frame, LLMServiceMetadataFrame):
             # Auto-configure realtime mode on the assistant half too — the
             # broadcast reaches both halves. The assistant only needs the flag
@@ -2272,8 +2274,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
             The frame pushed.
         """
         frame = await super().push_context_frame(direction)
-        self._push_context_on_bot_stopped_speaking = False
-        self._context_push_owed = False
+        if direction == FrameDirection.UPSTREAM:  # downstream runs no model
+            self._context_push_owed = False
         return frame
 
     async def _handle_llm_run(self, frame: LLMRunFrame):
@@ -2309,7 +2311,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
         await self.reset()
 
     async def _handle_end_or_cancel(self, frame: Frame):
-        await self._trigger_assistant_turn_stopped(interrupted=isinstance(frame, CancelFrame))
+        await self._trigger_assistant_turn_stopped(
+            interrupted=isinstance(frame, CancelFrame), ending=True
+        )
         await self._cleanup()
 
     async def _cleanup(self):
@@ -2474,6 +2478,12 @@ class LLMAssistantAggregator(LLMContextAggregator):
             run_while_bot_speaks: Push even if the bot is speaking (see
                 ``_handle_function_call_result``).
         """
+        # Owed until pushed: a deferred push goes out at a later call.
+        self._context_push_owed = True
+        # A realtime model may hold its reply open until it reads a tool result.
+        reply_open = self._assistant_turn_start_timestamp and not self._realtime_service_mode
+        # Words the caller said that the other half has yet to write.
+        unwritten = self._paired_user_aggregator and self._paired_user_aggregator._aggregation
         if self.has_queued_frame(FunctionCallResultFrame) or self.has_queued_frame(
             LLMMessagesAppendFrame
         ):
@@ -2491,15 +2501,15 @@ class LLMAssistantAggregator(LLMContextAggregator):
             logger.debug(
                 f"{self}: Function calls remain in progress — deferring context frame push."
             )
-        elif self._bot_speaking and not run_while_bot_speaks:
-            # Defer the context frame push until the bot finishes speaking. If multiple
-            # function call results arrive while the bot is speaking, they all accumulate
-            # in the context and a single push is performed once speaking stops, preventing
-            # the LLM from running multiple times and producing duplicated responses.
-            # This should be an edge case, since it would require a FunctionCallResultFrame
-            # being queued between an LLM response start and end frame.
-            logger.debug(f"{self}: Bot is speaking — deferring context frame push.")
-            self._push_context_on_bot_stopped_speaking = True
+        elif (
+            self._user_speaking
+            or unwritten
+            or reply_open
+            or (self._bot_speaking and not run_while_bot_speaks)
+        ):
+            # One request, once the reply is written and both sides are silent,
+            # with everything owed by then.
+            logger.debug(f"{self}: Reply or speech not over — deferring context frame push.")
         else:
             if self._paired_user_aggregator is not None:
                 await self._paired_user_aggregator._flush_pending_function_call_transcripts()
@@ -2903,7 +2913,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
 
         await self._call_event_handler("on_assistant_turn_started")
 
-    async def _trigger_assistant_turn_stopped(self, *, interrupted: bool = False):
+    async def _trigger_assistant_turn_stopped(
+        self, *, interrupted: bool = False, ending: bool = False
+    ):
         if not self._assistant_turn_start_timestamp:
             return
 
@@ -2930,6 +2942,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
             )
 
         self._assistant_turn_start_timestamp = ""
+        if self._context_push_owed and not ending:
+            await self._maybe_push_context()
 
     def _maybe_strip_turn_completion_markers(self, text: str) -> str:
         """Strip turn completion markers from assistant transcript.

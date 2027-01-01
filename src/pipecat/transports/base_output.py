@@ -545,6 +545,9 @@ class BaseOutputTransport(FrameProcessor):
             # If timestamps are equal, use this count to preserve the insertion order
             self._clock_queue_counter = itertools.count()
 
+            # Reply starts still in the audio queue; timed frames queued behind one wait.
+            self._queued_starts: dict[int, asyncio.Event] = {}
+
         @property
         def sample_rate(self) -> int:
             """Get the audio sample rate.
@@ -641,6 +644,12 @@ class BaseOutputTransport(FrameProcessor):
             finally:
                 self._executor.shutdown(wait=False)
 
+        @property
+        def has_sound(self) -> bool:
+            """Whether sound is playing or queued."""
+            queued = self._audio_task and self._audio_queue.has_frame(OutputAudioRawFrame)
+            return bool(self._bot_speaking or self._audio_runs or queued)
+
         async def handle_interruptions(self, frame: InterruptionFrame):
             """Handle interruption events by restarting tasks and clearing buffers.
 
@@ -655,6 +664,9 @@ class BaseOutputTransport(FrameProcessor):
             # clear the playout buffer on interruptions).
             self._audio_queue.reset()
             self.forget_synchronous_calls()
+            for gone in self._queued_starts.values():
+                gone.set()
+            self._queued_starts.clear()
             # The same goes for the audio still waiting to fill a chunk.
             self._audio_runs = deque((audio, flag) for audio, flag in self._audio_runs if flag)
 
@@ -727,7 +739,8 @@ class BaseOutputTransport(FrameProcessor):
             Args:
                 frame: The frame with timing information to handle.
             """
-            await self._clock_queue.put((frame.pts, next(self._clock_queue_counter), frame))
+            behind = next(reversed(self._queued_starts.values()), None)
+            await self._clock_queue.put((frame.pts, next(self._clock_queue_counter), frame, behind))
 
         async def handle_sync_frame(self, frame: Frame):
             """Handle frames that need synchronized processing.
@@ -735,6 +748,8 @@ class BaseOutputTransport(FrameProcessor):
             Args:
                 frame: The frame to handle synchronously.
             """
+            if isinstance(frame, LLMFullResponseStartFrame):
+                self._queued_starts[frame.id] = asyncio.Event()
             await self._audio_queue.put(frame)
 
         def _is_context_free_filler(self, frame: Frame) -> bool:
@@ -1219,6 +1234,8 @@ class BaseOutputTransport(FrameProcessor):
                     # downstream in case anyone else needs it.
                     if push_downstream:
                         await self._transport.push_frame(frame)
+                        if taken := self._queued_starts.pop(frame.id, None):
+                            taken.set()
                         if (
                             isinstance(frame, FunctionCallInProgressFrame)
                             and frame.cancel_on_interruption
@@ -1386,7 +1403,7 @@ class BaseOutputTransport(FrameProcessor):
             """Main clock/timing task handler for timed frame delivery."""
             running = True
             while running:
-                timestamp, _, frame = await self._clock_queue.get()
+                timestamp, _, frame, *behind = await self._clock_queue.get()
 
                 # If we hit an EndFrame, we can finish right away.
                 running = not isinstance(frame, EndFrame)
@@ -1401,6 +1418,9 @@ class BaseOutputTransport(FrameProcessor):
                     if timestamp > current_time:
                         wait_time = nanoseconds_to_seconds(timestamp - current_time)
                         await asyncio.sleep(wait_time)
+
+                    if behind and behind[0]:
+                        await behind[0].wait()
 
                     # Push frame downstream.
                     await self._transport.push_frame(frame)

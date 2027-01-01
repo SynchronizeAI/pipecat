@@ -6,8 +6,10 @@
 
 """Twilio Media Streams WebSocket protocol serializer for Pipecat."""
 
+import asyncio
 import base64
 import json
+import uuid
 from typing import TYPE_CHECKING, cast
 
 from loguru import logger
@@ -22,6 +24,8 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputDTMFFrame,
+    OutputDTMFUrgentFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
 )
@@ -170,6 +174,7 @@ class TwilioFrameSerializer(FrameSerializer):
                     f"Got: region='{region}', edge='{edge}'"
                 )
 
+        self._marks: dict[str, asyncio.Future] = {}
         self._stream_sid = stream_sid
         self._call_sid = call_sid
         self._account_sid = account_sid
@@ -201,6 +206,26 @@ class TwilioFrameSerializer(FrameSerializer):
             setup: Configuration object containing setup parameters.
         """
         self._sample_rate = self._params.sample_rate or setup.audio_in_sample_rate
+
+    # Twilio plays the keys itself, so they are not sent as tones in the audio.
+    sends_dtmf = True
+
+    async def press(self, send, keys: Frame, seconds: float) -> bool:
+        """Send the keys and a mark: true once the mark is echoed with no clear before it."""
+        name = uuid.uuid4().hex
+        echo = self._marks[name] = asyncio.get_running_loop().create_future()
+        mark = {"event": "mark", "streamSid": self._stream_sid, "mark": {"name": name}}
+        try:
+            # Registered first: a clear before the mark is back leaves the keys unconfirmed.
+            if not (
+                await send(keys) and await send(OutputTransportMessageUrgentFrame(message=mark))
+            ):
+                return False
+            return await asyncio.wait_for(echo, seconds)
+        except TimeoutError:
+            return False
+        finally:
+            del self._marks[name]
 
     async def serialize(self, frame: Frame) -> str | bytes | None:
         """Serializes a Pipecat frame to Twilio WebSocket format.
@@ -254,7 +279,16 @@ class TwilioFrameSerializer(FrameSerializer):
                     await self._hang_up_call()
                 return None
         elif isinstance(frame, InterruptionFrame):
+            # The caller is heard at once. A clear drops keys Twilio has not played
+            # yet and still echoes their mark, so that echo no longer confirms them.
+            for echo in self._marks.values():
+                if not echo.done():
+                    echo.set_result(False)
             answer = {"event": "clear", "streamSid": self._stream_sid}
+            return json.dumps(answer)
+        elif isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
+            digits = "".join(button.value for button in frame.buttons or [])
+            answer = {"event": "dtmf", "streamSid": self._stream_sid, "dtmf": {"digits": digits}}
             return json.dumps(answer)
         elif isinstance(frame, AudioRawFrame):
             data = frame.audio
@@ -366,7 +400,12 @@ class TwilioFrameSerializer(FrameSerializer):
             logger.warning(f"Failed to parse JSON message: {data}")
             return None
 
-        if message.get("event") == "media":
+        if message.get("event") == "mark":
+            echo = self._marks.get(message.get("mark", {}).get("name"))
+            if echo and not echo.done():
+                echo.set_result(True)
+            return None
+        elif message.get("event") == "media":
             payload_base64 = message.get("media", {}).get("payload")
             if not payload_base64:
                 return None

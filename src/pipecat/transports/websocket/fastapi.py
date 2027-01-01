@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable
 from loguru import logger
 from pydantic import BaseModel, Field
 
+from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.audio.utils import pcm_to_wav
 from pipecat.frames.frames import (
     CancelFrame,
@@ -29,6 +30,7 @@ from pipecat.frames.frames import (
     InputTransportMessageFrame,
     InterruptionFrame,
     OutputAudioRawFrame,
+    OutputDTMFUrgentFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
     StartFrame,
@@ -521,6 +523,8 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             frame: The frame to process.
             direction: The direction of frame flow in the pipeline.
         """
+        # Asked before the senders drop what they hold: is any sound of ours on the line?
+        sounding = any(sender.has_sound for sender in self._media_senders.values())
         await super().process_frame(frame, direction)
 
         if isinstance(frame, InterruptionFrame):
@@ -528,7 +532,9 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             if self._params.fixed_audio_packet_size:
                 self._audio_send_buffer.clear()
 
-            await self._write_frame(frame)
+            # A clear stops our sound. With none it would only drop keys being pressed.
+            if sounding:
+                await self._write_frame(frame)
             self._next_send_time = 0
 
     async def send_message(
@@ -540,6 +546,16 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             frame: The transport message frame to send.
         """
         await self._write_frame(frame)
+
+    @property
+    def sends_dtmf(self) -> bool:
+        """Whether the line can press keys and confirm it."""
+        return getattr(self._params.serializer, "sends_dtmf", False)
+
+    async def send_dtmf(self, buttons: list[KeypadEntry], seconds: float) -> bool:
+        """Send keys, and say whether the other end confirmed they went out."""
+        keys = OutputDTMFUrgentFrame(buttons=buttons)
+        return await self._params.serializer.press(self._write_frame, keys, seconds)
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the WebSocket with timing simulation.
