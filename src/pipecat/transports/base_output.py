@@ -644,6 +644,12 @@ class BaseOutputTransport(FrameProcessor):
             finally:
                 self._executor.shutdown(wait=False)
 
+        @property
+        def has_sound(self) -> bool:
+            """Whether sound is playing or queued."""
+            queued = self._audio_task and self._audio_queue.has_frame(OutputAudioRawFrame)
+            return bool(self._bot_speaking or self._audio_runs or queued)
+
         async def handle_interruptions(self, frame: InterruptionFrame):
             """Handle interruption events by restarting tasks and clearing buffers.
 

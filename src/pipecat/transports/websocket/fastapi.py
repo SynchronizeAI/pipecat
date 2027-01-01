@@ -523,6 +523,8 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             frame: The frame to process.
             direction: The direction of frame flow in the pipeline.
         """
+        # Asked before the senders drop what they hold: is any sound of ours on the line?
+        sounding = any(sender.has_sound for sender in self._media_senders.values())
         await super().process_frame(frame, direction)
 
         if isinstance(frame, InterruptionFrame):
@@ -530,7 +532,9 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             if self._params.fixed_audio_packet_size:
                 self._audio_send_buffer.clear()
 
-            await self._write_frame(frame)
+            # A clear stops our sound. With none it would only drop keys being pressed.
+            if sounding:
+                await self._write_frame(frame)
             self._next_send_time = 0
 
     async def send_message(
