@@ -472,6 +472,7 @@ class LLMService(UserTurnCompletionLLMServiceMixin, AIService, Generic[TAdapter]
         # Holds a speculative response until its turn is confirmed. Frames are
         # routed through it on the way out, in `push_frame`.
         self._speculation_gate = SpeculationGate(name=f"{self}::SpeculationGate")
+        self._withdrawn_id = 0  # the latest withdrawal of an early request
         # Can drop what this service pushes or the function calls it runs.
         # See `_OutputGate`.
         self._output_gate: _OutputGate | None = None
@@ -1159,6 +1160,10 @@ class LLMService(UserTurnCompletionLLMServiceMixin, AIService, Generic[TAdapter]
         rest of them. Unlike an interruption this leaves the turn open — the bot
         never spoke, and the user is still mid-turn.
         """
+        # A withdrawal is a system frame, so it can overtake the request it
+        # withdraws while that one still waits to start.
+        self._withdrawn_id = frame.id
+
         # Runs before the frame reaches the gate, which is what clears the
         # speculation, so this still sees the one being withdrawn.
         if not self._speculation_gate.is_speculating:
@@ -1167,6 +1172,14 @@ class LLMService(UserTurnCompletionLLMServiceMixin, AIService, Generic[TAdapter]
         logger.debug(f"{self}: eager end of turn withdrawn, stopping the speculative inference")
         await self._start_interruption()
         await self.stop_all_metrics()
+
+    def _is_void(self, frame: Frame) -> bool:
+        # Frame ids rise: a request made before the withdrawal is the one withdrawn.
+        return (
+            isinstance(frame, LLMContextFrame)
+            and frame.speculation
+            and frame.id < self._withdrawn_id
+        )
 
     async def _handle_summary_request(self, frame: LLMContextSummaryRequestFrame):
         """Handle context summarization request from aggregator.
