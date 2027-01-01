@@ -7,6 +7,7 @@
 import asyncio
 import contextlib
 import io
+import itertools
 import json
 import unittest
 from types import SimpleNamespace
@@ -244,7 +245,7 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([message.content for message in stopped], ["555-0142"])
         self.assertEqual(context.messages[-1]["content"], "555-0142")
 
-    async def _said_over_the_bot(self):
+    async def _said_over_the_bot(self, *during, before_end=(), after_end=(), closed_first=True):
         """A "네" inside the bot's question: the context and what each request read."""
         context = LLMContext([{"role": "user", "content": "내일 방문돼요?"}])
         strategy = MinWordsUserTurnStartStrategy(min_words=2)
@@ -258,6 +259,7 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
             ),
         )
         requests = []
+        word = TranscriptionFrame(text="네", user_id="", timestamp="now")
 
         @user.event_handler("on_words_over_bot")
         async def _note(aggregator):
@@ -266,8 +268,8 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         class _Asked(FrameProcessor):
             async def process_frame(self, frame, direction):
                 await super().process_frame(frame, direction)
-                if isinstance(frame, LLMContextFrame) and direction == FrameDirection.DOWNSTREAM:
-                    requests.append([message["content"] for message in frame.context.messages])
+                if isinstance(frame, LLMContextFrame):
+                    requests.append([m.get("content") for m in frame.context.messages])
                 await self.push_frame(frame, direction)
 
         await run_test(
@@ -276,12 +278,14 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
                 BotStartedSpeakingFrame(),
                 LLMFullResponseStartFrame(),
                 LLMTextFrame("오전 열 시 맞으세요?"),
+                *[frame for step in during or [word] for frame in (SleepFrame(), step)],
                 SleepFrame(),
-                TranscriptionFrame(text="네", user_id="", timestamp="now"),
-                SleepFrame(),
+                *([LLMFullResponseEndFrame(), SleepFrame()] if closed_first else []),
                 BotStoppedSpeakingFrame(),
                 SleepFrame(),
-                LLMFullResponseEndFrame(),
+                *before_end,
+                *([] if closed_first else [LLMFullResponseEndFrame(), SleepFrame()]),
+                *after_end,
                 SleepFrame(),
             ],
         )
@@ -309,6 +313,103 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(params.get("previous_response_id"), "resp_1")
         self.assertEqual([item["content"] for item in params["input"]], ["over", "네"])
+
+    async def test_words_over_the_bot_and_a_tool_result_make_one_request(self):
+        result = FunctionCallResultFrame(
+            function_name="look_up",
+            tool_call_id="1",
+            arguments={},
+            result={"free": True},
+        )
+        word = TranscriptionFrame(text="네", user_id="", timestamp="now")
+        # Live voices end the reply before their audio stops; that order first.
+        for order, closed_first in itertools.product(
+            ([result, word], [word, result]), (True, False)
+        ):
+            with self.subTest(first=type(order[0]).__name__, closed_first=closed_first):
+                context, requests = await self._said_over_the_bot(
+                    FunctionCallsStartedFrame(
+                        function_calls=[
+                            FunctionCallFromLLM(
+                                function_name="look_up",
+                                tool_call_id="1",
+                                arguments={},
+                                context=LLMContext(),
+                            )
+                        ]
+                    ),
+                    FunctionCallInProgressFrame(
+                        function_name="look_up",
+                        tool_call_id="1",
+                        arguments={},
+                        cancel_on_interruption=True,
+                    ),
+                    *order,
+                    closed_first=closed_first,
+                )
+                self.assertEqual(len(requests), 1, requests)
+                self.assertIn("네", requests[0])
+
+    async def test_words_or_a_tool_result_alone_make_one_request(self):
+        call = {"function_name": "look_up", "tool_call_id": "1", "arguments": {}}
+        tool = (
+            FunctionCallsStartedFrame(
+                function_calls=[FunctionCallFromLLM(context=LLMContext(), **call)]
+            ),
+            FunctionCallInProgressFrame(cancel_on_interruption=True, **call),
+            FunctionCallResultFrame(result={"free": True}, **call),
+        )
+        for during, closed_first in itertools.product(((), tool), (True, False)):
+            with self.subTest(tool=bool(during), closed_first=closed_first):
+                _, requests = await self._said_over_the_bot(*during, closed_first=closed_first)
+                self.assertEqual(len(requests), 1, requests)
+
+    async def test_words_over_the_bot_wait_while_the_caller_talks_again(self):
+        talking = [UserStartedSpeakingFrame()]
+        done = [UserStoppedSpeakingFrame()]
+        _, requests = await self._said_over_the_bot(before_end=talking, closed_first=False)
+        self.assertEqual(requests, [])
+        _, requests = await self._said_over_the_bot(
+            before_end=talking, after_end=done, closed_first=False
+        )
+        self.assertEqual(len(requests), 0)
+
+    async def test_a_reply_that_does_not_finish_still_lets_a_tool_result_out(self):
+        call = {"function_name": "look_up", "tool_call_id": "1", "arguments": {}}
+        started = FunctionCallsStartedFrame(
+            function_calls=[FunctionCallFromLLM(context=LLMContext(), **call)]
+        )
+        running = FunctionCallInProgressFrame(cancel_on_interruption=False, **call)
+        result = FunctionCallResultFrame(result={"free": True}, run_llm=True, **call)
+        spoken = [LLMTextFrame("확인해 볼게요."), BotStartedSpeakingFrame()]
+        # How the reply goes after the result arrived while it was open.
+        for name, reply, ending in (
+            # A model that fails or answers nothing still closes its reply.
+            ("empty", [], [LLMFullResponseEndFrame()]),
+            ("failed midway", spoken, [LLMFullResponseEndFrame(), BotStoppedSpeakingFrame()]),
+            ("withdrawn", [], [InterruptionFrame()]),
+            ("interrupted", spoken, [InterruptionFrame(), BotStoppedSpeakingFrame()]),
+        ):
+            with self.subTest(name):
+                context = LLMContext()
+                requests = []
+
+                class _Asked(FrameProcessor):
+                    async def process_frame(self, frame, direction, seen=requests):
+                        await super().process_frame(frame, direction)
+                        if isinstance(frame, LLMContextFrame):
+                            seen.append(frame.context.messages[-1].get("content"))
+                        await self.push_frame(frame, direction)
+
+                pair = LLMContextAggregatorPair(context)
+                frames = [LLMFullResponseStartFrame(), *reply, started, running, result]
+                await run_test(
+                    Pipeline([_Asked(), pair.assistant()]),
+                    frames_to_send=[
+                        step for frame in [*frames, *ending] for step in (frame, SleepFrame())
+                    ],
+                )
+                self.assertEqual(len(requests), 1, requests)
 
     async def test_kept_transcript_merges_with_speech_resumed_at_bot_stop(self):
         context = LLMContext()
