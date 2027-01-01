@@ -1329,9 +1329,15 @@ class FrameProcessor(BaseObject):
             await self.cancel_task(self.__process_frame_task)
             self.__process_frame_task = None
 
+    def _is_void(self, frame: Frame) -> bool:
+        """Whether a frame was withdrawn while it waited here, so it is not processed."""
+        return False
+
     async def __process_frame(
         self, frame: Frame, direction: FrameDirection, callback: FrameCallback | None
     ):
+        if self._is_void(frame):
+            return
         try:
             await self._call_event_handler("on_before_process_frame", frame)
 
