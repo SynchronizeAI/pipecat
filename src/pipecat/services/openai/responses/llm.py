@@ -45,6 +45,7 @@ from pipecat.adapters.llm.services.open_ai_responses_adapter import (
 )
 from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
+    ErrorFrame,
     Frame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
@@ -705,9 +706,12 @@ class _BaseOpenAIResponsesLLMService(LLMService[OpenAIResponsesLLMAdapter]):
         logger.warning(
             f"{self}: Response {response_id} completed with no text or function call ({details})"
         )
-        await self.push_error(
-            error_msg=f"LLM response {response_id} completed with no text or function call"
+        error = ErrorFrame(
+            error=f"LLM response {response_id} completed with no text or function call"
         )
+        # The model did complete: a reader can tell this from a provider failure.
+        error.metadata["dograh_completed_empty"] = True
+        await self.push_error_frame(error)
 
 
 # ---------------------------------------------------------------------------
