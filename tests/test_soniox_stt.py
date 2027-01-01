@@ -9,6 +9,7 @@ import json
 from unittest.mock import AsyncMock
 
 import pytest
+from loguru import logger
 from websockets.protocol import State
 
 from pipecat.frames.frames import (
@@ -390,6 +391,34 @@ async def test_soniox_cancels_eager_turn_on_changed_tokens_and_vad_start(monkeyp
     await service.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
     assert not service.eager_end_of_turn_pending
     assert len([event for event in events if event == ("push", UserTurnResponseCancelFrame)]) == 2
+
+
+@pytest.mark.asyncio
+async def test_soniox_says_why_an_early_request_was_dropped(monkeypatch):
+    service = _instrumented_service(
+        monkeypatch,
+        [],
+        vad_force_turn_endpoint=False,
+        enable_eager_end_of_turn=True,
+        eager_end_of_turn_stability_timeout=0,
+    )
+    lines = []
+    sink = logger.add(lines.append, level="INFO", format="{message}")
+    try:
+        service._last_non_final_transcription = [{"text": "가나다", "is_final": False}]
+        await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+        await asyncio.sleep(0.01)
+        service._websocket = _FakeWebsocket(
+            [json.dumps({"tokens": [{"text": "라마바", "is_final": False}]})]
+        )
+        await service._receive_messages()
+        await asyncio.sleep(0.01)
+        await service.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    finally:
+        logger.remove(sink)
+
+    dropped = [line.strip().split(": ")[-1] for line in lines if "early request dropped" in line]
+    assert dropped == ["changed text", "renewed speech"]
 
 
 @pytest.mark.asyncio

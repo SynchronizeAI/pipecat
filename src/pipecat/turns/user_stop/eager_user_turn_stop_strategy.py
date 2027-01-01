@@ -153,6 +153,7 @@ class EagerUserTurnStopStrategy(ExternalUserTurnStopStrategy):
             )
             return
 
+        logger.info(f"{self}: early request dropped: different final")
         logger.debug(
             f"{self}: eager end of turn missed, discarding the speculative response "
             f"(eager: [{speculation.text}], committed: [{self._text}])"
@@ -174,7 +175,7 @@ class EagerUserTurnStopStrategy(ExternalUserTurnStopStrategy):
             # The turn ended without resolving the speculation — the stop
             # watchdog, an interruption, session end. Nothing else will withdraw
             # it, so the response would be held until the gate times out.
-            logger.debug(f"{self}: turn ended unresolved, discarding the speculative response")
+            logger.info(f"{self}: early request dropped: turn ended unresolved")
             await self.cancel_user_turn_speculation()
 
     async def _speculate(self, frame: EagerTranscriptionFrame):
@@ -200,10 +201,7 @@ class EagerUserTurnStopStrategy(ExternalUserTurnStopStrategy):
         if self._speculation is not speculation:
             return
 
-        logger.debug(
-            f"{self}: eager end of turn unresolved after {self._speculation_timeout}s, "
-            "discarding the speculative response"
-        )
+        logger.info(f"{self}: early request dropped: no final in time")
         self._speculation = None
         await self.cancel_user_turn_speculation()
 

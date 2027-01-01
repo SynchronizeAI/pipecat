@@ -587,7 +587,7 @@ class SonioxSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
             # full network round-trip plus model TTFB later and remains the
             # fallback when no VAD analyzer is configured. No-op in Pipecat
             # mode or mid-turn.
-            await self._cancel_eager_end_of_turn()
+            await self._cancel_eager_end_of_turn("renewed speech")
             self._eager_transcript = ""
             await self._user_turn_started()
         elif isinstance(frame, VADUserStoppedSpeakingFrame) and not self._vad_force_turn_endpoint:
@@ -835,7 +835,7 @@ class SonioxSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
                         if self.eager_end_of_turn_pending and not _SonioxWhitespaceMatch().matches(
                             self._eager_transcript, text
                         ):
-                            await self._cancel_eager_end_of_turn()
+                            await self._cancel_eager_end_of_turn("changed text")
                             self._eager_transcript = ""
                         await self._schedule_eager_stability_timer(text)
 

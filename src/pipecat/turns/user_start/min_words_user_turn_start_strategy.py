@@ -38,7 +38,6 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         use_interim: bool = True,
         ack_tokens: Collection[str] = (),
         interrupt_tokens: Collection[str] = (),
-        ignore_filler_only: bool = False,
         **kwargs,
     ):
         """Initialize the minimum words bot turn start strategy.
@@ -50,8 +49,6 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
                 earlier detection.
             ack_tokens: Words that do not count during bot speech.
             interrupt_tokens: Leading words that bypass the minimum threshold.
-            ignore_filler_only: Whether to discard idle filler text without delaying turn
-                start.
             **kwargs: Additional keyword arguments.
         """
         super().__init__(**kwargs)
@@ -63,7 +60,6 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
             frozenset(ack_tokens),
             frozenset(interrupt_tokens),
         )
-        self._ignore_filler_only = ignore_filler_only
         self.last_decision = {"words": 0, "class": "speech", "bot_active": False}
 
     async def handle_user_turn_started(self):
@@ -129,7 +125,6 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
             self._min_words,
             self._ack_tokens,
             self._interrupt_tokens,
-            self._ignore_filler_only,
         )
         is_interim = isinstance(frame, InterimTranscriptionFrame)
         logger.debug(f"{self} decision={self.last_decision} interim_transcription={is_interim}")
@@ -137,8 +132,6 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         if ack_only:
             await self.push_frame(UserBackchannelFrame(frame.text, frame.user_id, frame.timestamp))
         if ack_only or filler_only:
-            if filler_only and not self._bot_speaking and self._ignore_filler_only:
-                await self.report_user_turn_started()
             self._pending_transcript = False
             await self.trigger_reset_aggregation()
         elif not should_trigger:

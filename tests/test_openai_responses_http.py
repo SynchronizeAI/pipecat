@@ -601,7 +601,7 @@ class TestHttpEmptyResponse:
 
     async def _run(self, *events):
         service = _make_service()
-        service.push_error = AsyncMock()
+        service.push_error_frame = AsyncMock()
         service.run_function_calls = AsyncMock()
         with patch("pipecat.services.openai.responses.llm.logger") as mock_logger:
             await _run(service, *events)
@@ -612,8 +612,8 @@ class TestHttpEmptyResponse:
         reasoning = ResponseReasoningItem(id="rs_1", type="reasoning", summary=[])
         service, mock_logger = await self._run(self._completed([reasoning]))
 
-        service.push_error.assert_awaited_once()
-        assert "resp_1" in service.push_error.call_args.kwargs["error_msg"]
+        service.push_error_frame.assert_awaited_once()
+        assert "resp_1" in service.push_error_frame.call_args.args[0].error
         assert "['reasoning']" in mock_logger.warning.call_args.args[0]
 
     @pytest.mark.asyncio
@@ -621,7 +621,7 @@ class TestHttpEmptyResponse:
         refusal = ResponseOutputRefusal(type="refusal", refusal="I can't help with that.")
         service, mock_logger = await self._run(self._completed([self._message([refusal])]))
 
-        service.push_error.assert_awaited_once()
+        service.push_error_frame.assert_awaited_once()
         assert "['message[refusal]']" in mock_logger.warning.call_args.args[0]
 
     @pytest.mark.asyncio
@@ -631,7 +631,7 @@ class TestHttpEmptyResponse:
             _text_delta_event("Hello"), self._completed([self._message([text])])
         )
 
-        service.push_error.assert_not_awaited()
+        service.push_error_frame.assert_not_awaited()
         mock_logger.warning.assert_not_called()
 
     @pytest.mark.asyncio
@@ -645,7 +645,7 @@ class TestHttpEmptyResponse:
         done.item = call
         service, _ = await self._run(added, done, self._completed([call]))
 
-        service.push_error.assert_not_awaited()
+        service.push_error_frame.assert_not_awaited()
         service.run_function_calls.assert_awaited_once()
 
     @pytest.mark.asyncio

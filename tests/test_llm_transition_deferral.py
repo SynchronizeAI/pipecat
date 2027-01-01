@@ -1,13 +1,19 @@
 """Replay provider streams and playback/interruption ordering without network calls."""
 
-import json
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
 from google.genai import types
+from openai.types.responses import (
+    ResponseFunctionToolCall,
+    ResponseOutputItemAddedEvent,
+    ResponseOutputItemDoneEvent,
+    ResponseTextDeltaEvent,
+)
 
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.frames.frames import (
@@ -15,27 +21,35 @@ from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     CancelFrame,
     EndFrame,
+    FunctionCallResultFrame,
     InterruptionFrame,
     LLMConfigureOutputFrame,
-    FunctionCallResultFrame,
     StopFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.anthropic.llm import AnthropicLLMService
 from pipecat.services.google.llm import GoogleLLMService
-from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.llm_service import LLMService
+from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.services.openai.responses.llm import (
+    OpenAIResponsesHttpLLMService,
+    OpenAIResponsesLLMService,
+)
 from pipecat.utils.asyncio.task_manager import TaskManager
 
 
-@pytest_asyncio.fixture(params=["openai", "google", "anthropic"])
+@pytest_asyncio.fixture(params=["openai", "google", "anthropic", "responses", "responses_http"])
 async def service(request):
     if request.param == "google":
         llm = GoogleLLMService(api_key="test-key")
     elif request.param == "anthropic":
         client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(create=AsyncMock())))
         llm = AnthropicLLMService(api_key="test-key", client=client)
+    elif request.param == "responses":
+        llm = OpenAIResponsesLLMService(api_key="test-key")
+    elif request.param == "responses_http":
+        llm = OpenAIResponsesHttpLLMService(api_key="test-key")
     else:
         with patch.object(OpenAILLMService, "create_client"):
             llm = OpenAILLMService(api_key="test-key")
@@ -46,6 +60,9 @@ async def service(request):
             pipeline_worker=SimpleNamespace(app_resources=None, worker_runner=None),
         )
     )
+    if isinstance(llm, (OpenAIResponsesLLMService, OpenAIResponsesHttpLLMService)):
+        llm._client = AsyncMock()
+        llm._ensure_connected = llm._ws_send = AsyncMock()
     llm.push_frame = AsyncMock()
     llm.run_function_calls = AsyncMock()
     for name in ("end_call", "transfer_agent"):
@@ -121,6 +138,41 @@ async def respond(
             )
 
         service._stream_response = stream
+    elif isinstance(service, OpenAIResponsesLLMService):
+
+        async def events():
+            yield {"type": "response.output_text.delta", "delta": text}
+            if during_stream:
+                await during_stream()
+            for i, name in enumerate(names):
+                item = {"type": "function_call", "id": f"item-{i}", "call_id": f"call-{i}"}
+                item |= {"name": name, "arguments": json.dumps(arguments or {})}
+                yield {"type": "response.output_item.added", "item": item}
+                yield {"type": "response.output_item.done", "item": item}
+            # A response answered inside this one reads its own events.
+            streams.pop()
+            yield {"type": "response.completed", "response": {"id": "r", "output": []}}
+
+        streams = service.__dict__.setdefault("_streams", [])
+        streams.append(events())
+        service._ws_recv = lambda: anext(streams[-1])
+    elif isinstance(service, OpenAIResponsesHttpLLMService):
+
+        async def events():
+            yield ResponseTextDeltaEvent.model_construct(delta=text)
+            if during_stream:
+                await during_stream()
+            for i, name in enumerate(names):
+                item = ResponseFunctionToolCall.model_construct(
+                    id=f"item-{i}",
+                    call_id=f"call-{i}",
+                    name=name,
+                    arguments=json.dumps(arguments or {}),
+                )
+                yield ResponseOutputItemAddedEvent.model_construct(item=item)
+                yield ResponseOutputItemDoneEvent.model_construct(item=item)
+
+        service._create_stream = AsyncMock(return_value=events())
     else:
 
         class Stream:
@@ -269,6 +321,8 @@ async def test_fresh_response_does_not_revive_an_interrupted_stream(service, old
 async def test_invalid_json_call_returns_error_and_runs_valid_sibling(service):
     if isinstance(service, GoogleLLMService):
         pytest.skip("the malformed-JSON regression covers Anthropic and OpenAI")
+    if isinstance(service, (OpenAIResponsesLLMService, OpenAIResponsesHttpLLMService)):
+        pytest.skip("this stream stand-in is Chat Completions'")
     if isinstance(service, AnthropicLLMService):
 
         async def stream(api_call, params):
@@ -428,3 +482,34 @@ async def test_playback_can_finish_before_the_transition_is_parsed(service, more
     service.run_function_calls.reset_mock()
     await respond(service, ["transfer_agent"])
     service.run_function_calls.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["interruption", "interrupted_stop", None])
+async def test_a_transition_that_survives_interruption_is_never_held_or_dropped(service, first):
+    service.register_function(
+        "refuse", AsyncMock(), is_node_transition=True, survives_interruption=True
+    )
+
+    async def interrupt():
+        if first == "interruption":
+            await service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        elif first:
+            await service.process_frame(
+                BotStoppedSpeakingFrame(interrupted=True), FrameDirection.UPSTREAM
+            )
+
+    await respond(service, ["refuse"], during_stream=interrupt)
+
+    service.run_function_calls.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_interruption_cancels_only_the_calls_that_do_not_survive_it(service):
+    service._cancel_function_call = AsyncMock()
+    service.register_function("refuse", AsyncMock(), survives_interruption=True)
+
+    await service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+    cancelled = {call.args[0] for call in service._cancel_function_call.await_args_list}
+    assert cancelled == {"end_call", "transfer_agent", "save_booking"}

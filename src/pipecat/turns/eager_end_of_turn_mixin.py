@@ -138,12 +138,12 @@ class EagerEndOfTurnSTTServiceMixin(FrameProcessor):
             )
         )
 
-    async def _cancel_eager_end_of_turn(self):
+    async def _cancel_eager_end_of_turn(self, reason: str = "withdrawn by the service"):
         """Withdraw the prediction."""
         if not self._eager_end_of_turn_pending:
             return
 
-        logger.trace(f"{self}: eager end of turn withdrawn")
+        logger.info(f"{self}: early request dropped: {reason}")
         self._eager_end_of_turn_pending = False
         await self.push_frame(UserTurnResponseCancelFrame())
 

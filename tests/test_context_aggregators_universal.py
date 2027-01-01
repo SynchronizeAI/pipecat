@@ -108,7 +108,10 @@ from pipecat.turns.user_start import (
     TranscriptionUserTurnStartStrategy,
     VADUserTurnStartStrategy,
 )
-from pipecat.turns.user_start.barge_in_words import ACKNOWLEDGEMENT_TOKENS
+from pipecat.turns.user_start.barge_in_words import (
+    ACKNOWLEDGEMENT_TOKENS,
+    INTERRUPTION_TOKENS,
+)
 from pipecat.turns.user_stop import (
     BaseUserTurnStopStrategy,
     ExternalUserTurnStopStrategy,
@@ -206,7 +209,9 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
 
     async def test_short_transcript_during_bot_speech_is_answered_after_bot_stops(self):
         context = LLMContext()
-        strategy = OrderedMinWordsUserTurnStartStrategy(min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS)
+        strategy = OrderedMinWordsUserTurnStartStrategy(
+            min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS
+        )
         pair = LLMContextAggregatorPair(
             context,
             user_params=LLMUserAggregatorParams(
@@ -239,7 +244,9 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
 
     async def test_kept_transcript_merges_with_speech_resumed_at_bot_stop(self):
         context = LLMContext()
-        strategy = OrderedMinWordsUserTurnStartStrategy(min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS)
+        strategy = OrderedMinWordsUserTurnStartStrategy(
+            min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS
+        )
         pair = LLMContextAggregatorPair(
             context,
             user_params=LLMUserAggregatorParams(
@@ -1066,6 +1073,39 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
             logger.remove(handler_id)
         self.assertIn("interruptions to stay off", sink.getvalue())
         self.assertIn("enable_interruptions=False", sink.getvalue())
+
+    async def test_word_said_into_silence_reaches_the_llm(self):
+        """A service's one-word turn ends with that word in the context."""
+        for word in ("어.", "음.", "Um.", "Uh.", "네.", "Hi."):
+            with self.subTest(word=word):
+                context = LLMContext()
+                user_aggregator = LLMUserAggregator(
+                    context,
+                    params=LLMUserAggregatorParams(
+                        user_turn_strategies=UserTurnStrategies(
+                            start=[
+                                MinWordsUserTurnStartStrategy(
+                                    min_words=2,
+                                    ack_tokens=ACKNOWLEDGEMENT_TOKENS,
+                                    interrupt_tokens=INTERRUPTION_TOKENS,
+                                )
+                            ],
+                            stop=[ExternalUserTurnStopStrategy()],
+                        )
+                    ),
+                )
+                down, _ = await run_test(
+                    Pipeline([user_aggregator]),
+                    frames_to_send=[
+                        ProposedUserStartedSpeakingFrame(),
+                        TranscriptionFrame(word, "cat", "now", finalized=True),
+                        ProposedUserStoppedSpeakingFrame(),
+                        SleepFrame(sleep=0.1),
+                    ],
+                )
+
+                self.assertEqual(context.get_messages(), [{"role": "user", "content": word}])
+                self.assertTrue(any(isinstance(frame, LLMContextFrame) for frame in down))
 
     async def test_user_turn_stop_timeout_no_transcription(self):
         context = LLMContext()
@@ -4476,6 +4516,18 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         assistant = LLMAssistantAggregator(context, _realtime_service_mode=True)
         with self.assertRaises(RuntimeError):
             assistant._require_paired_user_aggregator()
+
+    async def test_words_held_for_a_quiet_tool_result_are_asked_when_the_turn_ends(self):
+        context = LLMContext()
+        pair = LLMContextAggregatorPair(context)
+        user, assistant = pair.user(), pair.assistant()
+        user._pending_function_call_transcripts = [("네", "네", "now")]
+        assistant._user_speaking = True
+
+        _, up = await run_test(assistant, frames_to_send=[UserStoppedSpeakingFrame()])
+
+        self.assertIn(LLMContextFrame, [type(frame) for frame in up])
+        self.assertEqual(context.get_messages(), [{"role": "user", "content": "네"}])
 
 
 if __name__ == "__main__":

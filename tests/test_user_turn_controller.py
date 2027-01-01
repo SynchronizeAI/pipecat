@@ -623,7 +623,6 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
                         min_words=2,
                         ack_tokens=ACKNOWLEDGEMENT_TOKENS if filtered else (),
                         interrupt_tokens=INTERRUPTION_TOKENS if filtered else (),
-                        ignore_filler_only=filtered,
                     )
                     controller = UserTurnController(
                         user_turn_strategies=UserTurnStrategies(

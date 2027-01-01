@@ -44,6 +44,8 @@ from pipecat.adapters.llm.services.open_ai_responses_adapter import (
     OpenAIResponsesLLMInvocationParams,
 )
 from pipecat.frames.frames import (
+    BotStoppedSpeakingFrame,
+    ErrorFrame,
     Frame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
@@ -65,6 +67,7 @@ from pipecat.services.llm_service import (
 from pipecat.services.openai.base_llm import OPENAI_MODEL_WITHOUT_RESPONSE_SCHEMA
 from pipecat.services.settings import LLMSettings
 from pipecat.utils.http import TIMEOUT_EXCEPTIONS, connection_limits
+from pipecat.utils.text.alnum_utils import has_alnum
 from pipecat.utils.tracing.service_decorators import traced_llm
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
@@ -390,6 +393,12 @@ class _BaseOpenAIResponsesLLMService(LLMService[OpenAIResponsesLLMAdapter]):
         """Check if this service can generate processing metrics."""
         return True
 
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        """Release a node transition deferred until the bot's words have played."""
+        if isinstance(frame, BotStoppedSpeakingFrame):
+            await self._run_pending_node_transition_function_calls(frame)
+        await super().process_frame(frame, direction)
+
     def _build_response_params(self, invocation_params: OpenAIResponsesLLMInvocationParams) -> dict:
         """Build parameters for a Responses API call.
 
@@ -462,6 +471,36 @@ class _BaseOpenAIResponsesLLMService(LLMService[OpenAIResponsesLLMAdapter]):
         """
         return not OPENAI_MODEL_WITHOUT_RESPONSE_SCHEMA.match(model)
 
+    def _token_usage(self, usage: ResponseUsage) -> LLMTokenUsage:
+        """Convert a response's usage into Pipecat's token usage.
+
+        Subclasses for servers that report usage fields OpenAI doesn't override
+        this.
+
+        Args:
+            usage: The usage reported with the response.
+
+        Returns:
+            The token usage to report.
+        """
+        # Third-party Responses API servers may omit fields the OpenAI SDK treats
+        # as required. The SDK's lenient streaming decoder leaves anything omitted
+        # as None — at the top level (token counts), as a missing detail
+        # sub-object, or as a missing field inside one. Coalesce each to 0 so a
+        # partial usage payload can't raise or leak None into metrics.
+        input_details = usage.input_tokens_details
+        output_details = usage.output_tokens_details
+        return LLMTokenUsage(
+            prompt_tokens=usage.input_tokens or 0,
+            completion_tokens=usage.output_tokens or 0,
+            total_tokens=usage.total_tokens or 0,
+            cache_read_input_tokens=(input_details.cached_tokens or 0) if input_details else 0,
+            cache_creation_input_tokens=(getattr(input_details, "cache_write_tokens", None) or 0)
+            if input_details
+            else 0,
+            reasoning_tokens=(output_details.reasoning_tokens or 0) if output_details else 0,
+        )
+
     async def run_inference(
         self,
         context: LLMContext,
@@ -513,6 +552,8 @@ class _BaseOpenAIResponsesLLMService(LLMService[OpenAIResponsesLLMAdapter]):
             }
 
         response = await self._client.responses.create(**params)
+        if response.usage:
+            await self._report_inference_usage(self._token_usage(response.usage))
 
         return response.output_text
 
@@ -665,9 +706,12 @@ class _BaseOpenAIResponsesLLMService(LLMService[OpenAIResponsesLLMAdapter]):
         logger.warning(
             f"{self}: Response {response_id} completed with no text or function call ({details})"
         )
-        await self.push_error(
-            error_msg=f"LLM response {response_id} completed with no text or function call"
+        error = ErrorFrame(
+            error=f"LLM response {response_id} completed with no text or function call"
         )
+        # The model did complete: a reader can tell this from a provider failure.
+        error.metadata["dograh_completed_empty"] = True
+        await self.push_error_frame(error)
 
 
 # ---------------------------------------------------------------------------
@@ -1055,6 +1099,7 @@ class OpenAIResponsesLLMService(
             context: The LLM context containing conversation history.
         """
         lane = await self._choose_next_response_lane()
+        self._begin_tool_response()
 
         adapter = self.get_llm_adapter()
         self._log_llm_response(context)
@@ -1190,7 +1235,9 @@ class OpenAIResponsesLLMService(
         current_arguments: dict[str, str] = {}
         reasoning_summary_open = False
         has_text = False
+        stream_errored = False
         lane = self._current_response_lane
+        generation = self._tool_response_generation
 
         deadline = time.monotonic() + output_timeout_secs if output_timeout_secs else None
 
@@ -1234,7 +1281,7 @@ class OpenAIResponsesLLMService(
             if event_type == "response.output_text.delta":
                 await self.stop_ttfb_metrics()
                 delta = event.get("delta", "")
-                has_text = has_text or bool(delta.strip())
+                has_text = has_text or has_alnum(delta)
                 await self._push_llm_text(delta)
 
             elif event_type == "response.reasoning_summary_text.delta":
@@ -1323,6 +1370,7 @@ class OpenAIResponsesLLMService(
                     or f"Response {event_type.split('.')[-1]}"
                 )
                 await self.push_error(error_msg=f"LLM response error: {error_msg}")
+                stream_errored = True
                 break
 
             elif event_type == "error":
@@ -1336,12 +1384,20 @@ class OpenAIResponsesLLMService(
                     raise _ConnectionLimitReachedError(message)
                 else:
                     await self.push_error(error_msg=f"WebSocket API error: {message}")
+                    stream_errored = True
                     break
+
+        # As over HTTP: a call announced but cut off by an error has no
+        # arguments yet and must not run.
+        if stream_errored:
+            function_calls = {k: v for k, v in function_calls.items() if v["arguments"]}
 
         # Process any function calls
         if function_calls:
             fc_list = self._process_function_calls(context, function_calls)
-            await self.run_function_calls(fc_list)
+            await self._run_or_defer_function_calls(
+                fc_list, text_generated=has_text, response_generation=generation
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1426,38 +1482,9 @@ class OpenAIResponsesHttpLLMService(_BaseOpenAIResponsesLLMService):
             logger.debug(f"{self}: Retrying response creation due to timeout")
             return await self._client.responses.create(**params)
 
-    def _token_usage(self, usage: ResponseUsage) -> LLMTokenUsage:
-        """Convert a response's usage into Pipecat's token usage.
-
-        Subclasses for servers that report usage fields OpenAI doesn't override
-        this.
-
-        Args:
-            usage: The usage reported with the response.
-
-        Returns:
-            The token usage to report.
-        """
-        # Third-party Responses API servers may omit fields the OpenAI SDK treats
-        # as required. The SDK's lenient streaming decoder leaves anything omitted
-        # as None — at the top level (token counts), as a missing detail
-        # sub-object, or as a missing field inside one. Coalesce each to 0 so a
-        # partial usage payload can't raise or leak None into metrics.
-        input_details = usage.input_tokens_details
-        output_details = usage.output_tokens_details
-        return LLMTokenUsage(
-            prompt_tokens=usage.input_tokens or 0,
-            completion_tokens=usage.output_tokens or 0,
-            total_tokens=usage.total_tokens or 0,
-            cache_read_input_tokens=(input_details.cached_tokens or 0) if input_details else 0,
-            cache_creation_input_tokens=(getattr(input_details, "cache_write_tokens", None) or 0)
-            if input_details
-            else 0,
-            reasoning_tokens=(output_details.reasoning_tokens or 0) if output_details else 0,
-        )
-
     @traced_llm
     async def _process_context(self, context: LLMContext):
+        generation = self._begin_tool_response()
         adapter = self.get_llm_adapter()
         self._log_llm_response(context)
 
@@ -1504,7 +1531,7 @@ class OpenAIResponsesHttpLLMService(_BaseOpenAIResponsesLLMService):
             async for event in event_iter:
                 if isinstance(event, ResponseTextDeltaEvent):
                     await self.stop_ttfb_metrics()
-                    has_text = has_text or bool(event.delta.strip())
+                    has_text = has_text or has_alnum(event.delta)
                     await self._push_llm_text(event.delta)
 
                 elif isinstance(event, ResponseReasoningSummaryTextDeltaEvent):
@@ -1616,7 +1643,9 @@ class OpenAIResponsesHttpLLMService(_BaseOpenAIResponsesLLMService):
         # Process any function calls
         if function_calls:
             fc_list = self._process_function_calls(context, function_calls)
-            await self.run_function_calls(fc_list)
+            await self._run_or_defer_function_calls(
+                fc_list, text_generated=has_text, response_generation=generation
+            )
 
 
 __all__ = [
