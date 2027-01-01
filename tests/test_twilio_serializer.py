@@ -21,7 +21,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from pipecat.audio.dtmf.types import KeypadEntry
-from pipecat.frames.frames import OutputDTMFFrame, OutputDTMFUrgentFrame
+from pipecat.frames.frames import (
+    InterruptionFrame,
+    OutputDTMFFrame,
+    OutputDTMFUrgentFrame,
+)
 from pipecat.serializers.twilio import TwilioFrameSerializer
 from tests.frame_processor_helpers import frame_processor_setup
 
@@ -191,3 +195,29 @@ async def test_keys_go_to_twilio_as_its_dtmf_message(frame_type):
 
     assert sent == {"event": "dtmf", "streamSid": "MZ1", "dtmf": {"digits": "1#*"}}
     assert serializer.sends_dtmf
+
+
+@pytest.mark.asyncio
+async def test_keys_count_as_sent_only_once_the_other_end_echoes_the_mark():
+    serializer = TwilioFrameSerializer(
+        stream_sid="MZ1", params=TwilioFrameSerializer.InputParams(auto_hang_up=False)
+    )
+    marks = []
+
+    async def echoed(frame):
+        marks.append(frame.message["mark"]["name"])
+        # Keys not yet played must not be cleared away.
+        assert await serializer.serialize(InterruptionFrame()) is None
+        await serializer.deserialize(json.dumps({"event": "mark", "mark": {"name": marks[0]}}))
+        return True
+
+    async def silent(frame):
+        return True
+
+    async def closed(frame):
+        return False
+
+    assert await serializer.played(echoed, 1)
+    assert not await serializer.played(silent, 0.01)
+    assert not await serializer.played(closed, 1)
+    assert await serializer.serialize(InterruptionFrame())

@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable
 from loguru import logger
 from pydantic import BaseModel, Field
 
+from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.audio.utils import pcm_to_wav
 from pipecat.frames.frames import (
     CancelFrame,
@@ -29,7 +30,6 @@ from pipecat.frames.frames import (
     InputTransportMessageFrame,
     InterruptionFrame,
     OutputAudioRawFrame,
-    OutputDTMFFrame,
     OutputDTMFUrgentFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
@@ -543,11 +543,16 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         """
         await self._write_frame(frame)
 
-    def _supports_native_dtmf(self) -> bool:
+    @property
+    def sends_dtmf(self) -> bool:
+        """Whether the line can press keys and confirm it."""
         return getattr(self._params.serializer, "sends_dtmf", False)
 
-    async def _write_dtmf_native(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
-        await self._write_frame(frame)
+    async def send_dtmf(self, buttons: list[KeypadEntry], seconds: float) -> bool:
+        """Send keys, and say whether the other end confirmed they went out."""
+        serializer = self._params.serializer
+        keys = OutputDTMFUrgentFrame(buttons=buttons)
+        return await self._write_frame(keys) and await serializer.played(self._write_frame, seconds)
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the WebSocket with timing simulation.

@@ -6,8 +6,10 @@
 
 """Twilio Media Streams WebSocket protocol serializer for Pipecat."""
 
+import asyncio
 import base64
 import json
+import uuid
 from typing import TYPE_CHECKING, cast
 
 from loguru import logger
@@ -172,6 +174,7 @@ class TwilioFrameSerializer(FrameSerializer):
                     f"Got: region='{region}', edge='{edge}'"
                 )
 
+        self._marks: dict[str, asyncio.Future] = {}
         self._stream_sid = stream_sid
         self._call_sid = call_sid
         self._account_sid = account_sid
@@ -206,6 +209,21 @@ class TwilioFrameSerializer(FrameSerializer):
 
     # Twilio plays the keys itself, so they are not sent as tones in the audio.
     sends_dtmf = True
+
+    async def played(self, send, seconds: float) -> bool:
+        """Whether the other end echoes a mark sent now, so what preceded it went out."""
+        name = uuid.uuid4().hex
+        echo = self._marks[name] = asyncio.get_running_loop().create_future()
+        mark = {"event": "mark", "streamSid": self._stream_sid, "mark": {"name": name}}
+        try:
+            if not await send(OutputTransportMessageUrgentFrame(message=mark)):
+                return False
+            await asyncio.wait_for(echo, seconds)
+            return True
+        except TimeoutError:
+            return False
+        finally:
+            del self._marks[name]
 
     async def serialize(self, frame: Frame) -> str | bytes | None:
         """Serializes a Pipecat frame to Twilio WebSocket format.
@@ -259,6 +277,8 @@ class TwilioFrameSerializer(FrameSerializer):
                     await self._hang_up_call()
                 return None
         elif isinstance(frame, InterruptionFrame):
+            if self._marks:
+                return None  # clearing now would drop keys Twilio has not played yet
             answer = {"event": "clear", "streamSid": self._stream_sid}
             return json.dumps(answer)
         elif isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
@@ -375,7 +395,12 @@ class TwilioFrameSerializer(FrameSerializer):
             logger.warning(f"Failed to parse JSON message: {data}")
             return None
 
-        if message.get("event") == "media":
+        if message.get("event") == "mark":
+            echo = self._marks.get(message.get("mark", {}).get("name"))
+            if echo and not echo.done():
+                echo.set_result(None)
+            return None
+        elif message.get("event") == "media":
             payload_base64 = message.get("media", {}).get("payload")
             if not payload_base64:
                 return None
