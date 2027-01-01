@@ -280,34 +280,35 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([message.content for message in stopped], ["555-0142 extension 9"])
         self.assertEqual(context.messages[-1]["content"], "555-0142 extension 9")
 
-    async def test_acknowledgement_only_transcript_during_bot_speech_is_dropped(self):
-        context = LLMContext()
-        strategy = OrderedMinWordsUserTurnStartStrategy(
-            min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS
-        )
-        pair = LLMContextAggregatorPair(
-            context,
-            user_params=LLMUserAggregatorParams(
-                user_turn_strategies=UserTurnStrategies(
-                    start=[strategy],
-                    stop=[ExternalUserTurnStopStrategy(wait_for_transcript=False)],
-                ),
-            ),
-        )
-        user, assistant = pair
+    async def test_words_that_did_not_stop_the_bot_all_reach_the_context(self):
+        for said in (["yeah"], ["네네"], ["내일요", "음"]):
+            with self.subTest(said=said):
+                context = LLMContext()
+                strategy = OrderedMinWordsUserTurnStartStrategy(
+                    min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS
+                )
+                pair = LLMContextAggregatorPair(
+                    context,
+                    user_params=LLMUserAggregatorParams(
+                        user_turn_strategies=UserTurnStrategies(
+                            start=[strategy],
+                            stop=[ExternalUserTurnStopStrategy(wait_for_transcript=False)],
+                        ),
+                    ),
+                )
 
-        await self._run_ordered_frames(
-            pair,
-            strategy,
-            [
-                BotStartedSpeakingFrame(),
-                TranscriptionFrame(text="yeah", user_id="", timestamp="now"),
-                VADUserStoppedSpeakingFrame(),
-                BotStoppedSpeakingFrame(),
-            ],
-        )
+                await self._run_ordered_frames(
+                    pair,
+                    strategy,
+                    [
+                        BotStartedSpeakingFrame(),
+                        *(TranscriptionFrame(text=t, user_id="", timestamp="now") for t in said),
+                        VADUserStoppedSpeakingFrame(),
+                        BotStoppedSpeakingFrame(),
+                    ],
+                )
 
-        self.assertEqual(context.messages, [])
+                self.assertEqual([m["content"] for m in context.messages], [" ".join(said)])
 
     async def test_llm_run(self):
         context = LLMContext()

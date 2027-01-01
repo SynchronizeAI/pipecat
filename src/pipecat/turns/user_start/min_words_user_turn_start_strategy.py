@@ -56,6 +56,8 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         self._use_interim = use_interim
         self._bot_speaking = False
         self._pending_transcript = False
+        # Whether the turn last reported is words that did not stop the bot.
+        self.over_bot = False
         self._ack_tokens, self._interrupt_tokens = (
             frozenset(ack_tokens),
             frozenset(interrupt_tokens),
@@ -109,6 +111,7 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         """
         self._bot_speaking = False
         if self._pending_transcript:
+            self.over_bot = True
             await self.report_user_turn_started(
                 enable_interruptions=False, user_speech_ended=True
             )
@@ -131,15 +134,11 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
 
         if ack_only:
             await self.push_frame(UserBackchannelFrame(frame.text, frame.user_id, frame.timestamp))
-        if ack_only or filler_only:
+        # The words and the count only decide whether the bot stops. What was
+        # said is kept, and becomes a turn once the bot has finished.
+        if should_trigger:
             self._pending_transcript = False
-            await self.trigger_reset_aggregation()
-        elif not should_trigger:
-            if self._bot_speaking and self._ack_tokens and self.last_decision["words"]:
-                if isinstance(frame, TranscriptionFrame):
-                    self._pending_transcript = True
-            else:
-                await self.trigger_reset_aggregation()
-        else:
-            self._pending_transcript = False
+            self.over_bot = False
             await self.report_user_turn_started()
+        elif self._bot_speaking and isinstance(frame, TranscriptionFrame) and frame.text.strip():
+            self._pending_transcript = True

@@ -196,7 +196,7 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(should_start)
 
-    async def test_acknowledgements_are_backchannels_while_bot_speaks(self):
+    async def test_acknowledgements_do_not_stop_the_bot_and_are_kept(self):
         from pipecat.turns.user_start.barge_in_words import (
             ACKNOWLEDGEMENT_TOKENS,
             INTERRUPTION_TOKENS,
@@ -227,11 +227,14 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(events["turns"], [])
                 self.assertIsInstance(events["frames"][0], UserBackchannelFrame)
                 self.assertEqual(events["frames"][0].text, text)
-                self.assertEqual(events["resets"], 1)
+                self.assertEqual(events["resets"], 0)
                 self.assertEqual(
                     strategy.last_decision,
                     {"words": 0, "class": "backchannel", "bot_active": True},
                 )
+                await strategy.process_frame(BotStoppedSpeakingFrame())
+                self.assertEqual(len(events["turns"]), 1)
+                self.assertTrue(strategy.over_bot)
 
     async def test_leading_interrupt_tokens_bypass_word_threshold_in_both_languages(self):
         from pipecat.turns.user_start.barge_in_words import (
@@ -353,7 +356,7 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(events["resets"], 0)
                 self.assertFalse(strategy.last_decision["bot_active"])
 
-    async def test_filler_only_text_is_ignored_while_bot_speaks(self):
+    async def test_filler_only_text_does_not_stop_the_bot_and_is_kept(self):
         strategy = MinWordsUserTurnStartStrategy(min_words=2)
         events = await self._listen(strategy)
 
@@ -361,8 +364,10 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
         await strategy.process_frame(TranscriptionFrame(text="um", user_id="cat", timestamp="now"))
 
         self.assertEqual(events["turns"], [])
-        self.assertEqual(events["resets"], 1)
+        self.assertEqual(events["resets"], 0)
         self.assertEqual(strategy.last_decision["class"], "filler")
+        await strategy.process_frame(BotStoppedSpeakingFrame())
+        self.assertEqual(len(events["turns"]), 1)
 
     async def test_all_filter_rules_remain_off_by_default(self):
         for text, bot_active, expected_start in (
