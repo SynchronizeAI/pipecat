@@ -7,8 +7,13 @@
 """A word-timed reply queued behind speech still playing, through the real transport."""
 
 import asyncio
+import base64
+import json
 import unittest
 from dataclasses import dataclass
+from unittest.mock import patch
+
+from websockets.protocol import State
 
 from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
@@ -35,8 +40,8 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.services.inworld.tts import InworldTTSService
 from pipecat.tests.mock_transport import MockOutputTransport
-from pipecat.tests.mock_tts_service import MockTTSService
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transports.base_transport import TransportParams
 from pipecat.turns.user_start import MinWordsUserTurnStartStrategy
@@ -51,22 +56,49 @@ class _Kept(TextFrame, UninterruptibleFrame):
     """A timed frame an interruption keeps."""
 
 
-class _Voice(MockTTSService):
-    """A voice that times its words: the last one starts well before its audio ends."""
+class _Provider:
+    """Inworld's end of the socket: audio faster than it plays, with word times."""
+
+    state = State.OPEN
 
     def __init__(self):
-        super().__init__(
-            mock_audio_duration_ms=1000,
-            chunk_size=3200,
-            frame_delay=0.001,
-            pause_frame_processing=False,
-            push_text_frames=False,
-        )
+        self.replies: asyncio.Queue = asyncio.Queue()
 
-    async def run_tts(self, text, context_id):
-        await self.add_word_timestamps([("확인해", 0.0), ("볼게요.", 0.2)], context_id)
-        async for frame in super().run_tts(text, context_id):
-            yield frame
+    async def send(self, raw):
+        message = json.loads(raw)
+
+        def reply(**result):
+            self.replies.put_nowait({"result": {"contextId": message.get("contextId"), **result}})
+
+        if words := message.get("send_text", {}).get("text", "").split():
+            seconds = 0.5 * len(words) + 0.8  # the voice ends on a tail
+            alignment = {
+                "words": words,
+                "wordStartTimeSeconds": [0.5 * i for i in range(len(words))],
+                "wordEndTimeSeconds": [0.5 * i + 0.4 for i in range(len(words))],
+            }
+            audio = base64.b64encode(bytes(int(16000 * seconds) * 2)).decode()
+            reply(
+                audioChunk={
+                    "audioContent": audio,
+                    "timestampInfo": {"wordAlignment": alignment},
+                }
+            )
+            reply(flushCompleted={})
+        elif "close_context" in message:
+            reply(contextClosed={})
+
+    async def close(self):
+        self.state = State.CLOSED
+        self.replies.put_nowait(None)
+
+    async def __aiter__(self):
+        while (reply := await self.replies.get()) is not None:
+            yield json.dumps(reply)
+
+
+async def _connect(*args, **kwargs):
+    return _Provider()
 
 
 class _Transport(MockOutputTransport):
@@ -77,6 +109,7 @@ class _Transport(MockOutputTransport):
         return await super().write_audio_frame(frame)
 
 
+@patch.object(InworldTTSService, "_websocket_connect", _connect)
 class TestReplyQueuedBehindSpeech(unittest.IsolatedAsyncioTestCase):
     async def _run(self, *after_text, end=True):
         """Play a filler, queue a reply behind it, and collect what happened."""
@@ -107,7 +140,7 @@ class TestReplyQueuedBehindSpeech(unittest.IsolatedAsyncioTestCase):
             happened.append(f"written: {message.content}")
 
         frames = [
-            TTSSpeakFrame("잠시만요.", append_to_context=False),
+            TTSSpeakFrame("잠시만 기다려 주세요 지금 볼게요.", append_to_context=False),
             SleepFrame(0.3),
             LLMFullResponseStartFrame(),
             LLMTextFrame(REPLY),
@@ -118,12 +151,12 @@ class TestReplyQueuedBehindSpeech(unittest.IsolatedAsyncioTestCase):
                 [
                     user,
                     _Llm(),
-                    _Voice(),
+                    InworldTTSService(api_key="test", sample_rate=16000),
                     _Transport(params=TransportParams(audio_out_enabled=True)),
                     assistant,
                 ]
             ),
-            frames_to_send=[*frames, SleepFrame(3)],
+            frames_to_send=[*frames, SleepFrame(8)],
         )
         return happened
 
@@ -144,7 +177,7 @@ class TestReplyQueuedBehindSpeech(unittest.IsolatedAsyncioTestCase):
     async def test_the_reply_is_written_and_words_over_it_are_answered(self):
         happened = await self._run(
             LLMFullResponseEndFrame(),
-            SleepFrame(1.0),  # the caller speaks while the reply itself plays
+            SleepFrame(4.6),  # the caller speaks while the reply itself plays
             TranscriptionFrame(text="네", user_id="", timestamp="now"),
             UserStoppedSpeakingFrame(),
         )
