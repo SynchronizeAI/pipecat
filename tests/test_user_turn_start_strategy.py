@@ -369,6 +369,30 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
         await strategy.process_frame(BotStoppedSpeakingFrame())
         self.assertEqual(len(events["turns"]), 1)
 
+    async def test_fillers_alone_never_stop_the_bot(self):
+        for text in ("um um", "uh uh um", "음 어"):
+            with self.subTest(text=text):
+                strategy = MinWordsUserTurnStartStrategy(
+                    min_words=2, ack_tokens=ACKNOWLEDGEMENT_TOKENS
+                )
+                events = await self._listen(strategy)
+                await strategy.process_frame(BotStartedSpeakingFrame())
+                await strategy.process_frame(
+                    TranscriptionFrame(text=text, user_id="cat", timestamp="now")
+                )
+                self.assertEqual(events["turns"], [])
+
+    async def test_a_turn_still_being_spoken_when_the_bot_ends_is_not_over_it(self):
+        strategy = MinWordsUserTurnStartStrategy(min_words=2)
+        events = await self._listen(strategy)
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(TranscriptionFrame(text="네", user_id="cat", timestamp="now"))
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(BotStoppedSpeakingFrame())
+
+        self.assertEqual(len(events["turns"]), 1)
+        self.assertFalse(strategy.over_bot)
+
     async def test_all_filter_rules_remain_off_by_default(self):
         for text, bot_active, expected_start in (
             ("yeah yeah", True, True),

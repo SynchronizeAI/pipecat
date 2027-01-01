@@ -740,6 +740,9 @@ class LLMUserAggregator(LLMContextAggregator):
         self._register_event_handler("on_user_turn_idle")
         self._register_event_handler("on_user_turn_inference_triggered")
         self._register_event_handler("on_user_turn_message_added")
+        self._register_event_handler("on_words_over_bot", sync=True)  # before they are written
+        self._turn_over_bot = False
+        self._words_over_reply: list[tuple[str, str, str]] = []
         self._register_event_handler("on_user_mute_started")
         self._register_event_handler("on_user_mute_stopped")
         self._register_event_handler("on_user_backchannel")
@@ -1079,15 +1082,24 @@ class LLMUserAggregator(LLMContextAggregator):
         content = f"{format_perception(perception)} {aggregation}" if perception else aggregation
         await self.reset()
 
+        # Words said over the bot stand after the sentence they were said over,
+        # which is written when its reply ends.
+        assistant = self._paired_assistant_aggregator
+        if self._turn_over_bot and assistant and assistant._assistant_turn_start_timestamp:
+            self._words_over_reply.append((content, aggregation, self._user_turn_start_timestamp))
+            return aggregation
+
         if self._function_call_ids:
             self._pending_function_call_transcripts.append(
                 (content, aggregation, self._user_turn_start_timestamp)
             )
-            if self._paired_assistant_aggregator is not None:
-                self._paired_assistant_aggregator._context_push_owed = True
+            if assistant is not None:
+                assistant._context_push_owed = True
             return aggregation
 
         await self._flush_pending_function_call_transcripts()
+        if self._turn_over_bot:
+            await self._call_event_handler("on_words_over_bot")
         self._context.add_message(cast(LLMContextMessage, {"role": self.role, "content": content}))
         await self.broadcast_frame(
             LLMContextUserTurnFrame,
@@ -1599,6 +1611,7 @@ class LLMUserAggregator(LLMContextAggregator):
         self._user_turn_start_timestamp = time_now_iso8601()
         self._full_user_turn_aggregation = None
         self._user_turn_answer_voided = False
+        self._turn_over_bot = getattr(strategy, "over_bot", False)
 
         interruptions_allowed = (
             self._params.should_interrupt is None or self._params.should_interrupt()
@@ -2908,6 +2921,17 @@ class LLMAssistantAggregator(LLMContextAggregator):
             return
 
         aggregation = await self.push_aggregation()
+        user = self._paired_user_aggregator
+        if user is not None and user._words_over_reply:
+            await user._call_event_handler("on_words_over_bot")
+            user._pending_function_call_transcripts += user._words_over_reply
+            user._words_over_reply = []
+            if user._function_call_ids:
+                self._context_push_owed = True
+            else:
+                await user._flush_pending_function_call_transcripts()
+                if not interrupted:  # an interruption brings its own turn to answer
+                    await user._run_llm()
         if aggregation:
             # Strip turn completion markers from the transcript
             aggregation = self._maybe_strip_turn_completion_markers(aggregation)

@@ -211,18 +211,17 @@ class TwilioFrameSerializer(FrameSerializer):
     sends_dtmf = True
 
     async def press(self, send, keys: Frame, seconds: float) -> bool:
-        """Send the keys and a mark: true once the mark is echoed, so the keys went out."""
+        """Send the keys and a mark: true once the mark is echoed with no clear before it."""
         name = uuid.uuid4().hex
         echo = self._marks[name] = asyncio.get_running_loop().create_future()
         mark = {"event": "mark", "streamSid": self._stream_sid, "mark": {"name": name}}
         try:
-            # Registered first: a clear between the keys and their mark would drop them.
+            # Registered first: a clear before the mark is back leaves the keys unconfirmed.
             if not (
                 await send(keys) and await send(OutputTransportMessageUrgentFrame(message=mark))
             ):
                 return False
-            await asyncio.wait_for(echo, seconds)
-            return True
+            return await asyncio.wait_for(echo, seconds)
         except TimeoutError:
             return False
         finally:
@@ -280,8 +279,11 @@ class TwilioFrameSerializer(FrameSerializer):
                     await self._hang_up_call()
                 return None
         elif isinstance(frame, InterruptionFrame):
-            if self._marks:
-                return None  # clearing now would drop keys Twilio has not played yet
+            # The caller is heard at once. A clear drops keys Twilio has not played
+            # yet and still echoes their mark, so that echo no longer confirms them.
+            for echo in self._marks.values():
+                if not echo.done():
+                    echo.set_result(False)
             answer = {"event": "clear", "streamSid": self._stream_sid}
             return json.dumps(answer)
         elif isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
@@ -401,7 +403,7 @@ class TwilioFrameSerializer(FrameSerializer):
         if message.get("event") == "mark":
             echo = self._marks.get(message.get("mark", {}).get("name"))
             if echo and not echo.done():
-                echo.set_result(None)
+                echo.set_result(True)
             return None
         elif message.get("event") == "media":
             payload_base64 = message.get("media", {}).get("payload")

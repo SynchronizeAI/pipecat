@@ -10,12 +10,13 @@ import io
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from loguru import logger
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import AdapterType, ToolsSchema
+from pipecat.adapters.llm.services.open_ai_responses_adapter import OpenAIResponsesLLMAdapter
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.expressive.perception import PerceptionSignal, format_perception
 from pipecat.frames.frames import (
@@ -92,6 +93,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     UserTurnStoppedMessage,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
+from pipecat.services.openai.responses.llm import OpenAIResponsesLLMService
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
@@ -241,6 +243,72 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([message.content for message in stopped], ["555-0142"])
         self.assertEqual(context.messages[-1]["content"], "555-0142")
+
+    async def _said_over_the_bot(self):
+        """A "네" inside the bot's question: the context and what each request read."""
+        context = LLMContext([{"role": "user", "content": "내일 방문돼요?"}])
+        strategy = MinWordsUserTurnStartStrategy(min_words=2)
+        user, assistant = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=UserTurnStrategies(
+                    start=[strategy],
+                    stop=[ExternalUserTurnStopStrategy(wait_for_transcript=False)],
+                ),
+            ),
+        )
+        requests = []
+
+        @user.event_handler("on_words_over_bot")
+        async def _note(aggregator):
+            aggregator.context.add_message({"role": "developer", "content": "over"})
+
+        class _Asked(FrameProcessor):
+            async def process_frame(self, frame, direction):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, LLMContextFrame) and direction == FrameDirection.DOWNSTREAM:
+                    requests.append([message["content"] for message in frame.context.messages])
+                await self.push_frame(frame, direction)
+
+        await run_test(
+            Pipeline([user, _Asked(), assistant]),
+            frames_to_send=[
+                BotStartedSpeakingFrame(),
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("오전 열 시 맞으세요?"),
+                SleepFrame(),
+                TranscriptionFrame(text="네", user_id="", timestamp="now"),
+                SleepFrame(),
+                BotStoppedSpeakingFrame(),
+                SleepFrame(),
+                LLMFullResponseEndFrame(),
+                SleepFrame(),
+            ],
+        )
+
+        return context, requests
+
+    async def test_words_said_over_the_bot_stand_after_its_sentence(self):
+        context, requests = await self._said_over_the_bot()
+
+        heard = ["내일 방문돼요?", "오전 열 시 맞으세요?", "over", "네"]
+        self.assertEqual([message["content"] for message in context.messages], heard)
+        self.assertEqual(requests, [heard])
+
+    async def test_words_said_over_the_bot_chain_onto_the_reply_they_answer(self):
+        context, _ = await self._said_over_the_bot()
+        items = (await OpenAIResponsesLLMAdapter().get_llm_invocation_params(context))["input"]
+        with patch.object(OpenAIResponsesLLMService, "_create_client"):
+            service = OpenAIResponsesLLMService(api_key="test-key")
+        reply = {"type": "output_text", "text": "오전 열 시 맞으세요?"}
+        service._store_previous_response_state(
+            "resp_1", items[:1], [{"type": "message", "role": "assistant", "content": [reply]}]
+        )
+
+        params = service._apply_previous_response_optimization({"input": items}, items)
+
+        self.assertEqual(params.get("previous_response_id"), "resp_1")
+        self.assertEqual([item["content"] for item in params["input"]], ["over", "네"])
 
     async def test_kept_transcript_merges_with_speech_resumed_at_bot_stop(self):
         context = LLMContext()

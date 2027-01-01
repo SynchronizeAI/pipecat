@@ -54,5 +54,5 @@ def _classify_text(text, bot_active, min_words, ack_tokens, interrupt_tokens):
     cls = (
         "backchannel" if ack else "filler" if filler else "interrupt" if interruption else "speech"
     )
-    should_trigger = interruption or words >= (min_words if bot_active else 1)
-    return {"words": words, "class": cls, "bot_active": bot_active}, ack, filler, should_trigger
+    should_trigger = interruption or (not filler and words >= (min_words if bot_active else 1))
+    return {"words": words, "class": cls, "bot_active": bot_active}, ack, should_trigger
