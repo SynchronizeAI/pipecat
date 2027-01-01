@@ -29,6 +29,8 @@ from pipecat.frames.frames import (
     InputTransportMessageFrame,
     InterruptionFrame,
     OutputAudioRawFrame,
+    OutputDTMFFrame,
+    OutputDTMFUrgentFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
     StartFrame,
@@ -539,6 +541,12 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         Args:
             frame: The transport message frame to send.
         """
+        await self._write_frame(frame)
+
+    def _supports_native_dtmf(self) -> bool:
+        return getattr(self._params.serializer, "sends_dtmf", False)
+
+    async def _write_dtmf_native(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         await self._write_frame(frame)
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:

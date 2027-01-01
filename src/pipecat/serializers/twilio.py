@@ -22,6 +22,8 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputDTMFFrame,
+    OutputDTMFUrgentFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
 )
@@ -202,6 +204,9 @@ class TwilioFrameSerializer(FrameSerializer):
         """
         self._sample_rate = self._params.sample_rate or setup.audio_in_sample_rate
 
+    # Twilio plays the keys itself, so they are not sent as tones in the audio.
+    sends_dtmf = True
+
     async def serialize(self, frame: Frame) -> str | bytes | None:
         """Serializes a Pipecat frame to Twilio WebSocket format.
 
@@ -255,6 +260,10 @@ class TwilioFrameSerializer(FrameSerializer):
                 return None
         elif isinstance(frame, InterruptionFrame):
             answer = {"event": "clear", "streamSid": self._stream_sid}
+            return json.dumps(answer)
+        elif isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
+            digits = "".join(button.value for button in frame.buttons or [])
+            answer = {"event": "dtmf", "streamSid": self._stream_sid, "dtmf": {"digits": digits}}
             return json.dumps(answer)
         elif isinstance(frame, AudioRawFrame):
             data = frame.audio

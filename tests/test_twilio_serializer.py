@@ -18,6 +18,10 @@ import json
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
+from pipecat.audio.dtmf.types import KeypadEntry
+from pipecat.frames.frames import OutputDTMFFrame, OutputDTMFUrgentFrame
 from pipecat.serializers.twilio import TwilioFrameSerializer
 from tests.frame_processor_helpers import frame_processor_setup
 
@@ -173,3 +177,17 @@ class TestHangUpBasicAuth(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frame_type", [OutputDTMFFrame, OutputDTMFUrgentFrame])
+async def test_keys_go_to_twilio_as_its_dtmf_message(frame_type):
+    serializer = TwilioFrameSerializer(
+        stream_sid="MZ1", params=TwilioFrameSerializer.InputParams(auto_hang_up=False)
+    )
+    buttons = [KeypadEntry(key) for key in "1#*"]
+
+    sent = json.loads(await serializer.serialize(frame_type(buttons=buttons)))
+
+    assert sent == {"event": "dtmf", "streamSid": "MZ1", "dtmf": {"digits": "1#*"}}
+    assert serializer.sends_dtmf
